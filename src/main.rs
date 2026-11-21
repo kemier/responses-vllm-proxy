@@ -1,5 +1,4 @@
 #[allow(clippy::duplicate_mod)]
-#[allow(clippy::duplicate_mod)]
 pub mod config;
 #[allow(clippy::duplicate_mod)]
 pub mod logger;
@@ -68,6 +67,7 @@ pub struct AppState {
 const MAX_VISION_CAPTIONS: usize = 64;
 
 /// In-process LRU of vision captions. Keys are process-local hashes.
+#[derive(Default)]
 pub struct VisionCaptionCache {
     entries: std::collections::HashMap<u64, String>,
     order: std::collections::VecDeque<u64>,
@@ -75,10 +75,7 @@ pub struct VisionCaptionCache {
 
 impl VisionCaptionCache {
     pub fn new() -> Self {
-        Self {
-            entries: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
-        }
+        Self::default()
     }
 
     pub fn get(&mut self, key: u64) -> Option<String> {
@@ -91,8 +88,9 @@ impl VisionCaptionCache {
     }
 
     pub fn insert(&mut self, key: u64, caption: String) {
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key, caption);
+        // One lookup instead of contains_key + insert (clippy map_entry).
+        if let Some(entry) = self.entries.get_mut(&key) {
+            *entry = caption;
             if let Some(pos) = self.order.iter().position(|k| *k == key) {
                 self.order.remove(pos);
             }
@@ -390,8 +388,8 @@ async fn send_upstream_retry<F>(
 /// request had to wait, and returns `Some(permit)` to hold for the duration
 /// of the upstream call, or `Some(None)` when throttling is disabled
 /// (max=0), or `Err(503 Response)` when the wait timed out.
-async fn throttle_model<'a>(
-    state: &'a AppState,
+async fn throttle_model(
+    state: &AppState,
     model: &str,
 ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Response> {
     let limit = state.model_throttle.limit_for(model);
@@ -400,7 +398,7 @@ async fn throttle_model<'a>(
     }
     // Resolve which provider will serve this model so two providers carrying
     // the same backend model ID get independent semaphore slots.
-    let provider_idx = state.cfg.upstream_for(&model).provider_idx;
+    let provider_idx = state.cfg.upstream_for(model).provider_idx;
     match state
         .model_throttle
         .acquire(model, provider_idx, MODEL_THROTTLE_TIMEOUT)
@@ -471,7 +469,7 @@ const DEFAULT_CONTEXT_WINDOW: u64 = 196_608;
 /// `max_model_len`; here each model's declared window is assumed to be what the
 /// backend enforces.)
 fn effective_context_window(state: &AppState, model_alias: &str) -> u64 {
-    get_context_window(&state, &model_alias)
+    get_context_window(state, model_alias)
 }
 
 /// Merge the model's configured `logit_bias` (config.yaml, per provider model)
@@ -511,7 +509,7 @@ fn apply_configured_logit_bias(payload: &mut Value, cfg: &config::Config, backen
 /// Rough char→token estimate used only for classifier prompt trimming.
 fn approx_tokens(s: &str) -> usize {
     // English/code mix ≈ 4 chars/token; round up so we stay under budget.
-    (s.len() + 3) / 4
+    s.len().div_ceil(4)
 }
 
 fn anthropic_content_text(content: &Value) -> String {
@@ -595,6 +593,55 @@ fn truncate_anthropic_classifier_prompt(body: &mut Value, max_tokens: usize) {
             ),
         );
     }
+}
+
+/// Read a request's generation budget, accepting both spellings: Chat
+/// Completions says `max_tokens`, Responses says `max_output_tokens`. Absent or
+/// non-numeric counts as 0, so a bare prompt is still capped on its own size.
+pub fn request_max_tokens(payload: &Value) -> u64 {
+    payload
+        .get("max_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| payload.get("max_output_tokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+}
+
+/// `context_overflow_response` plus the request's generation budget.
+///
+/// `estimate_tokens` only counts what is already in the prompt (messages +
+/// tool schemas), so it cannot see the overflow that matters most for a coding
+/// agent: a prompt that fits, plus a `max_tokens` that lets the generation
+/// cross the window. The backend then either 400s, 503s (shared-vLLM prefill
+/// saturated), or hangs silently with no response at all — the case that made
+/// this guard exist. Charging `max_tokens` in full is pessimistic (the model
+/// usually stops earlier), and pessimistic is the safe direction: rejecting a
+/// request that would have fit costs one client-side retry, letting one that
+/// would hang through costs a wedged upstream.
+pub fn context_overflow_for_request(
+    state: &AppState,
+    model_alias: &str,
+    payload: &Value,
+    log_tag: &str,
+) -> Option<Response> {
+    let estimated = estimate_tokens(payload);
+    let max_tokens = request_max_tokens(payload);
+    let window = effective_context_window(state, model_alias);
+    let total = (estimated as u64).saturating_add(max_tokens);
+    if total <= window {
+        return None;
+    }
+    logger::warn(
+        "context-overflow",
+        &format!(
+            "Rejecting before upstream: ~{} prompt tokens + {} max_tokens > context_window {} for model {} — forwarding would fail with 400/503 (route={})",
+            estimated, max_tokens, window, model_alias, log_tag
+        ),
+    );
+    let msg = format!(
+        "The input ({} estimated tokens) is longer than the model's context length ({} tokens). Compact the conversation or switch to a larger-context model.",
+        total, window
+    );
+    Some((StatusCode::BAD_REQUEST, msg).into_response())
 }
 
 /// Build an HTTP 400 response when a request's estimated token count exceeds
@@ -681,16 +728,17 @@ async fn main() {
     // raw config bytes, so a trace can be pinned to the config.yaml revision
     // that served it. On read failure the getter stays total (attribute
     // omitted).
-    match std::fs::read_to_string(&config_path) {
-        Ok(raw) => {
-            let mut h: u64 = 14695981039346656037;
-            for b in raw.as_bytes() {
-                h ^= *b as u64;
-                h = h.wrapping_mul(1099511627775);
-            }
-            otel::set_config_version(format!("{:016x}", h));
+    // `ok()` first so a missing/unreadable config stays total (the getter
+    // then omits the attribute) — the hash itself is a plain FNV-1a loop.
+    let raw = std::fs::read_to_string(&config_path).ok();
+    if raw.is_some() {
+        let raw = raw.unwrap();
+        let mut h: u64 = 14695981039346656037;
+        for b in raw.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(1099511627775);
         }
-        Err(_) => {}
+        otel::set_config_version(format!("{:016x}", h));
     }
 
     // Initialize logger
@@ -2792,6 +2840,15 @@ pub async fn handle_chat_completions(
 
     apply_configured_logit_bias(&mut request_json, &state.cfg, &backend_model);
 
+    // Hard cap: this route is a passthrough, so without a guard here an
+    // oversized request reaches the backend and either 400s, 503s, or hangs
+    // silently. CCR drives it and has no pre-turn compaction for the proxy's
+    // own models, so the client would just see a wedged turn.
+    if let Some(resp) = context_overflow_for_request(&state, &model, &request_json, "chat") {
+        otel::mark_error(&cx, "context overflow (400)");
+        return resp;
+    }
+
         let upstream = state.cfg.upstream_for(&backend_model);
         let base_url = upstream.base_url;
     let url = format!("{}/chat/completions", base_url);
@@ -4052,6 +4109,14 @@ async fn continue_messages(
                 cc_request.as_object().map(|o| o.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default(),
                 cc_request.get("stream_options").map(|v| v.to_string()).unwrap_or("MISSING".to_string())),
         );
+    }
+
+    // Hard cap: same guard as the Responses route. Claude Code / CCR drive
+    // this route, and the body built here is Anthropic-shaped, which is what
+    // those clients parse.
+    if let Some(resp) = context_overflow_for_request(&state, &backend_model, &cc_request, "messages") {
+        otel::mark_error(&cx, "context overflow (400)");
+        return resp;
     }
 
     let up_cx = otel::client_span(&cx, &format!("chat {}", backend_model), vec![otel::kv("gen_ai.request.model", &backend_model)]);
@@ -5561,6 +5626,42 @@ openai-compatibility:
         let state = test_state(Some(catalog));
         // 150K estimated tokens fits well within the 262144 window.
         assert!(context_overflow_response(&state, "deepseek-v4-flash", 150_000).is_none());
+    }
+
+    #[test]
+    fn guard_charges_max_output_tokens_and_rejects_before_upstream() {
+        // The Responses spelling: a prompt that fits alone, plus a
+        // max_output_tokens that crosses the window. Without charging the
+        // budget this request reaches the backend (400 / 503 / silent hang).
+        let state = test_state(Some(json!({ "models": [
+            {"slug": "coder-pack", "context_window": 262144}
+        ]})));
+        // 400_000 chars / 4 = ~100_000 estimated prompt tokens; + 200_000
+        // budget = 300_000 > the 262144 window. The prompt alone (100_000)
+        // would have passed, so this pins the budget term specifically.
+        let payload = json!({
+            "model": "coder-pack",
+            "messages": [{"role": "user", "content": "x".repeat(400_000)}],
+            "max_output_tokens": 200000,
+        });
+        let resp = context_overflow_for_request(&state, "coder-pack", &payload, "responses");
+        assert!(resp.is_some(), "prompt + budget over window must be rejected");
+        assert_eq!(resp.unwrap().status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn guard_allows_a_small_request_with_a_big_budget() {
+        // Small prompt, budget still inside the window: must not reject, so
+        // the guard cannot turn ordinary turns into 400s.
+        let state = test_state(Some(json!({ "models": [
+            {"slug": "coder-pack", "context_window": 262144}
+        ]})));
+        let payload = json!({
+            "model": "coder-pack",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16384,
+        });
+        assert!(context_overflow_for_request(&state, "coder-pack", &payload, "chat").is_none());
     }
 
     #[test]
