@@ -535,3 +535,66 @@ fn test_input_image_content() {
     assert!(content.contains("[image:"));
     assert!(content.contains("What's this?"));
 }
+
+// --- stop sequence passthrough (Responses `stop` -> Chat Completions `stop`) ---
+
+#[test]
+fn test_stop_sequences_forwarded() {
+    let req = json!({
+        "model": "glm-5.2",
+        "input": "Say hi",
+        "stop": ["END", "STOP"],
+    });
+    let out = responses_to_chat_completions("glm", &req, true);
+    let stop = out["stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 2);
+    assert_eq!(stop[0], "END");
+    assert_eq!(stop[1], "STOP");
+}
+
+#[test]
+fn test_stop_absent_stays_absent() {
+    // No `stop` in the request must not invent one: vLLM would otherwise see an
+    // empty stop list and behave differently from the "unset" case.
+    let req = json!({"model": "glm-5.2", "input": "Say hi"});
+    let out = responses_to_chat_completions("glm", &req, true);
+    assert!(out.get("stop").is_none());
+}
+
+#[test]
+fn test_empty_and_null_stop_dropped() {
+    let req = json!({"model": "glm", "input": "hi", "stop": []});
+    let out = responses_to_chat_completions("glm", &req, true);
+    assert!(out.get("stop").is_none());
+}
+
+#[test]
+fn test_non_string_stop_entries_dropped_not_fatal() {
+    // A numeric entry would make vLLM answer HTTP 400 for the whole request;
+    // the valid entries must still survive.
+    let req = json!({
+        "model": "glm",
+        "input": "hi",
+        "stop": ["ok", 7, json!(null)],
+    });
+    let out = responses_to_chat_completions("glm", &req, true);
+    let stop = out["stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 1);
+    assert_eq!(stop[0], "ok");
+}
+
+#[test]
+fn test_stop_is_not_moved_into_messages() {
+    // `stop` sits next to `input` in the Responses body; make sure the message
+    // builder never mistakes it for an input item.
+    let req = json!({
+        "model": "glm",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+        "stop": ["END"],
+    });
+    let out = responses_to_chat_completions("glm", &req, true);
+    let messages = out["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(out["stop"].as_array().unwrap().len(), 1);
+}

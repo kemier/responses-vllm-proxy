@@ -122,6 +122,43 @@ pub fn responses_to_chat_completions(model: &str, input: &Value, stream: bool) -
         out["parallel_tool_calls"] = ptc.clone();
     }
 
+    // stop → stop
+    //
+    // The Responses API spells the stop sequence list as `stop` (an array of
+    // strings), same spelling as Chat Completions, so this is a rename-free
+    // passthrough — but it has to be explicit. It was silently absent until
+    // now: the Anthropic path already forwarded `stop_sequences` → `stop`
+    // (see translate_anthropic.rs), so a client that set stop sequences on
+    // BOTH paths saw them honoured over /v1/messages and dropped here, where
+    // vLLM then kept generating past the intended boundary (the tag-scanner
+    // fallbacks in translate_response.rs are a last resort, not a substitute
+    // for a real stop list).
+    //
+    // Non-string entries are dropped rather than coerced: a numeric or object
+    // entry would make vLLM reject the whole request with a 400, and one bad
+    // entry must not be able to poison an otherwise-valid stop list.
+    if let Some(stops) = input.get("stop").and_then(|v| v.as_array()) {
+        let stop_arr: Vec<Value> = stops.iter()
+            .filter_map(|s| s.as_str().map(|v| json!(v)))
+            .collect();
+        let stop_payload = json!(stop_arr);
+        if stops.len() != stop_arr.len() {
+            logger::warn(
+                "translate_request",
+                &format!(
+                    "[stop] dropped {} non-string entry(s) of {} from Responses `stop` — \
+                     forwarded stop={}",
+                    stops.len() - stop_arr.len(),
+                    stops.len(),
+                    serde_json::to_string(&stop_payload).unwrap_or_default(),
+                ),
+            );
+        }
+        if !stop_arr.is_empty() {
+            out["stop"] = stop_payload;
+        }
+    }
+
     // instructions → system message
     if let Some(instructions) = input.get("instructions").and_then(|v| v.as_str()) {
         out["messages"].as_array_mut().unwrap().push(json!({
