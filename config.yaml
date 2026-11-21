@@ -80,24 +80,22 @@ openai-compatibility:
       prefix: "default"
       base-url: "http://192.168.124.14:8080/v1"
       api-key-env: "STRATA_UBUNTU_KEY"
-      # Sampler guards for every model this server runs (token IDs from the
-      # pack's tokenizer/vocab.json — the bias is a property of the served
-      # tokenizer, and this server is reached under names that no model entry
-      # declares: "strata-ubuntu", "strata-proxy", ...). Never let the model
-      # emit the ChatML role-boundary opener (im_start, 248045) or endoftext
-      # (248044) as content: on 2026-10-29 it opened a fake user turn
-      # mid-generation (boundary, "user", boundary, "user", "Continue") and
-      # then hit its im_end stop token — 8 output tokens, surfaced to Claude
-      # Code as a premature end_turn mid-task. im_end (248046) must stay
-      # unbanned: it is how turns end.
-      logit-bias:
-          "248044": -100
-          "248045": -100
+      # 2026-11-04: switched back from DeepSeek-V4.1-Flash to the Qwen
+      # coder pack (qwen3.8-flash-next-coder-iq1_m, VISION=no). Images are
+      # captioned via vision-model (Mac Ollama) before this backend.
       models:
           - name: qwen3.8-flash-next-coder-iq1_m
             alias: qwen3.8-flash-next-coder-iq1_m
             context_length: 262144
             tags: [coding, reasoning]
+            input_modalities: [text]
+          # Keep DeepSeek slug resolvable if/when dsv41 container is brought
+          # back; today the default upstream is Qwen again.
+          - name: qwen3.8-flash-next-coder-iq1_m
+            alias: deepseek-v4.1-flash
+            context_length: 262144
+            tags: [coding, reasoning]
+            input_modalities: [text]
     - name: "mac"
       prefix: "mac"
       base-url: "http://127.0.0.1:11434/v1"
@@ -144,7 +142,6 @@ openai-compatibility:
             alias: bge-m3
             context_length: 8192
             tags: [embedding]
-# Text-only backends (Strata coder) cannot take image blocks. A request that
-# includes one is described by this Ollama model, and the description is what
-# the coding model sees. Alias must resolve to the mac provider above.
+# Fallback captioner for text-only backends (Qwen coder has VISION=no).
+# Image blocks are described here before the coding model sees them.
 vision-model: qwen36-35b
