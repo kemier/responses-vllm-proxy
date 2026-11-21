@@ -388,10 +388,16 @@ async fn send_upstream_retry<F>(
 /// request had to wait, and returns `Some(permit)` to hold for the duration
 /// of the upstream call, or `Some(None)` when throttling is disabled
 /// (max=0), or `Err(503 Response)` when the wait timed out.
+///
+/// The `Err` variant is boxed on purpose: `axum::http::Response<axum::body::Body>`
+/// is large (it carries a body stream), and clippy flags any `Result` whose error
+/// variant dwarfs the success variant. Every handler that gets an `Err` here
+/// returns it straight to axum, so the call sites pay one `*resp` deref rather
+/// than a reallocation per rejected request.
 async fn throttle_model(
     state: &AppState,
     model: &str,
-) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Response> {
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Box<Response>> {
     let limit = state.model_throttle.limit_for(model);
     if limit == 0 {
         return Ok(None); // unlimited
@@ -415,7 +421,7 @@ async fn throttle_model(
                     MODEL_THROTTLE_TIMEOUT.as_secs()
                 ),
             );
-            Err((
+            Err(Box::new((
                 StatusCode::SERVICE_UNAVAILABLE,
                 [("retry-after", MODEL_THROTTLE_RETRY_AFTER)],
                 format!(
@@ -423,7 +429,7 @@ async fn throttle_model(
                     model, limit, MODEL_THROTTLE_RETRY_AFTER
                 ),
             )
-                .into_response())
+                .into_response()))
         }
     }
 }
@@ -1309,7 +1315,7 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
         Ok(p) => p,
         Err(e) => {
             otel::mark_error(&cx, "throttle timeout (503)");
-            return e;
+            return *e;
         }
     };
 
@@ -2730,7 +2736,7 @@ pub async fn handle_chat_completions(
         Ok(p) => p,
         Err(e) => {
             otel::mark_error(&cx, "throttle timeout (503)");
-            return e;
+            return *e;
         }
     };
 
@@ -3797,7 +3803,7 @@ pub async fn handle_messages(
         Ok(p) => p,
         Err(e) => {
             otel::mark_error(&cx, "throttle timeout (503)");
-            return e;
+            return *e;
         }
     };
 

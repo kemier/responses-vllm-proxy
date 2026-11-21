@@ -98,44 +98,6 @@ impl LogLevel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn new_conn_id_is_8_hex_chars() {
-        let id = new_conn_id();
-        assert_eq!(id.len(), 8);
-        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[tokio::test]
-    async fn new_conn_id_is_unique() {
-        let a = new_conn_id();
-        let b = new_conn_id();
-        assert_ne!(a, b, "two consecutive conn_ids should differ");
-    }
-
-    #[tokio::test]
-    async fn set_conn_id_scopes_correctly() {
-        // Task-locals set via set_conn_id must be visible inside the
-        // scoped future. When the scope exits, the task-local is unset.
-        let conn = "deadbeef";
-        set_conn_id(conn, async {
-            // Read the task-local from within the scope
-            let val = CONN_ID.get();
-            assert_eq!(val.as_deref(), Some(conn));
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn conn_id_unset_outside_scope() {
-        // When no scope is set, try_get returns Err(AccessError) → None
-        let val = CONN_ID.try_get().ok().flatten();
-        assert_eq!(val, None);
-    }
-}
 
 struct LoggerState {
     log_dir: PathBuf,
@@ -594,5 +556,44 @@ pub fn extract_error_summary(body: &str, max_len: usize) -> String {
             end -= 1;
         }
         format!("{}...", &body[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn new_conn_id_is_8_hex_chars() {
+        let id = new_conn_id();
+        assert_eq!(id.len(), 8);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn new_conn_id_is_unique() {
+        let a = new_conn_id();
+        let b = new_conn_id();
+        assert_ne!(a, b, "two consecutive conn_ids should differ");
+    }
+
+    #[tokio::test]
+    async fn set_conn_id_scopes_correctly() {
+        // Task-locals set via set_conn_id must be visible inside the
+        // scoped future. When the scope exits, the task-local is unset.
+        let conn = "deadbeef";
+        set_conn_id(conn, async {
+            // Read the task-local from within the scope
+            let val = CONN_ID.get();
+            assert_eq!(val.as_deref(), Some(conn));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn conn_id_unset_outside_scope() {
+        // When no scope is set, try_get returns Err(AccessError) → None
+        let val = CONN_ID.try_get().ok().flatten();
+        assert_eq!(val, None);
     }
 }
