@@ -5,11 +5,11 @@
 //   - AnthropicStreamTranslator (streaming SSE translation)
 //   - chat_completions_to_anthropic (non-streaming response translation)
 
+use serde_json::{json, Value};
 use vllm_proxy::main::translate_anthropic::{
     anthropic_to_chat_completions, anthropic_to_chat_completions_with_vision,
     chat_completions_to_anthropic, AnthropicStreamTranslator,
 };
-use serde_json::{json, Value};
 
 // ─── anthropic_to_chat_completions (request) ───────────────────────────────
 
@@ -818,7 +818,11 @@ fn test_effort_output_config_mapping() {
         });
         let out = anthropic_to_chat_completions("qwen38-27b", &body, false);
         match expected {
-            Some(e) => assert_eq!(out.get("reasoning_effort").and_then(|v| v.as_str()), Some(e), "effort={effort}"),
+            Some(e) => assert_eq!(
+                out.get("reasoning_effort").and_then(|v| v.as_str()),
+                Some(e),
+                "effort={effort}"
+            ),
             None => assert!(out.get("reasoning_effort").is_none(), "effort={effort}"),
         }
     }
@@ -852,7 +856,10 @@ fn test_effort_thinking_budget_mapping() {
         "thinking": {"type": "disabled"},
     });
     let out = anthropic_to_chat_completions("qwen38-27b", &body, false);
-    assert_eq!(out.get("reasoning_effort").and_then(|v| v.as_str()), Some("none"));
+    assert_eq!(
+        out.get("reasoning_effort").and_then(|v| v.as_str()),
+        Some("none")
+    );
 }
 
 #[test]

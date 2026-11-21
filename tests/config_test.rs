@@ -58,10 +58,7 @@ openai-compatibility:
     let path = "/tmp/test_vllm_config2.yaml";
     std::fs::write(path, yaml).unwrap();
     let cfg = Config::load(path).unwrap();
-    assert_eq!(
-        cfg.provider().unwrap().base_url,
-        "https://api.example.com"
-    );
+    assert_eq!(cfg.provider().unwrap().base_url, "https://api.example.com");
 }
 
 #[test]
@@ -330,8 +327,14 @@ openai-compatibility:
     let cfg = Config::load(path).unwrap();
     assert_eq!(cfg.resolve_model("qwen"), "qwen-big");
     assert_eq!(cfg.resolve_model("mac/qwen"), "qwen-small");
-    assert_eq!(cfg.upstream_for("mac/qwen").base_url, "http://127.0.0.1:11434/v1");
-    assert_eq!(cfg.upstream_for("qwen").base_url, "http://192.168.124.14:8080/v1");
+    assert_eq!(
+        cfg.upstream_for("mac/qwen").base_url,
+        "http://127.0.0.1:11434/v1"
+    );
+    assert_eq!(
+        cfg.upstream_for("qwen").base_url,
+        "http://192.168.124.14:8080/v1"
+    );
 }
 
 #[test]
@@ -361,7 +364,10 @@ openai-compatibility:
     // also gets a qualified entry so the picker can offer both.
     assert_eq!(models.len(), 2);
     assert_eq!(models[0], ("qwen".to_string(), "qwen-big".to_string()));
-    assert_eq!(models[1], ("mac/qwen".to_string(), "qwen-small".to_string()));
+    assert_eq!(
+        models[1],
+        ("mac/qwen".to_string(), "qwen-small".to_string())
+    );
 }
 
 #[test]

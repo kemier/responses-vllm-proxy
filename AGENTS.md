@@ -56,7 +56,7 @@ Codex CLI / vscode-acp / Zed codex-acp
 - `cargo clippy` — lint (must pass with zero warnings)
 
 ### Code Style
-- Use `rustfmt` before committing: `rustfmt src/*.rs`
+- Format before committing: `cargo fmt` — **not** `rustfmt src/*.rs`, which falls back to edition 2015 on bare files and rejects every `async fn` in `main.rs`
 - Zero clippy warnings allowed
 - Indentation: 4 spaces (never tabs)
 - Logging: use `logger::debug()`, `logger::info()`, `logger::warn()`, `logger::error()` — never `println!` or `eprintln!`

@@ -15,9 +15,9 @@
 // abort_for_error() closes the stream without that fallback so the caller can
 // emit a real Anthropic `error` event instead.
 
+use serde_json::json;
 use vllm_proxy::main::translate_anthropic::AnthropicStreamTranslator;
 use vllm_proxy::main::translate_response::extract_upstream_error;
-use serde_json::json;
 
 /// The exact error payload the backend returns for an oversized request.
 const UPSTREAM_ERR: &str = r#"{"message":"upstream error","code":503}"#;
@@ -95,7 +95,9 @@ fn normal_stream_still_completes_with_content_and_stop() {
     t.translate_line(r#"data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}"#);
     t.translate_line(r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#);
     let done = t.translate_line("data: [DONE]");
-    assert!(done.iter().any(|e| e.contains("\"stop_reason\":\"end_turn\"")));
+    assert!(done
+        .iter()
+        .any(|e| e.contains("\"stop_reason\":\"end_turn\"")));
     assert!(done.iter().any(|e| e.contains("message_stop")));
 }
 

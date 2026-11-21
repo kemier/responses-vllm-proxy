@@ -3,14 +3,15 @@ pub mod config;
 #[allow(clippy::duplicate_mod)]
 pub mod logger;
 #[allow(clippy::duplicate_mod)]
+pub mod otel;
+#[allow(clippy::duplicate_mod)]
 pub mod translate_anthropic;
 #[allow(clippy::duplicate_mod)]
 pub mod translate_request;
 #[allow(clippy::duplicate_mod)]
 pub mod translate_response;
-#[allow(clippy::duplicate_mod)]
-pub mod otel;
 
+use axum::extract::Request;
 use axum::{
     body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Query, State, WebSocketUpgrade},
@@ -20,7 +21,6 @@ use axum::{
     routing::{get, post},
     Json,
 };
-use axum::extract::Request;
 use futures_util::StreamExt;
 use opentelemetry::Context;
 use serde_json::{json, Value};
@@ -152,8 +152,14 @@ mod vision_caption_cache_tests {
         assert_eq!(body["stream"], false);
         assert_eq!(body["options"]["num_predict"], 1024);
         assert_eq!(body["messages"][0]["images"][0], "QUJD");
-        assert!(body["messages"][0]["content"].as_str().unwrap().contains("plain paragraph"));
-        assert_eq!(ollama_api_root("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434");
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("plain paragraph"));
+        assert_eq!(
+            ollama_api_root("http://127.0.0.1:11434/v1"),
+            "http://127.0.0.1:11434"
+        );
     }
 }
 
@@ -187,16 +193,16 @@ const MAX_CONN_ID_CACHE: usize = 1024;
 ///
 /// Returns the guard itself (not the payload) — moving out of a `MutexGuard`
 /// is not allowed, and the caller needs the guard alive for its whole scope.
-fn recover_poisoned_lock<R>(
-    locked: Result<R, std::sync::PoisonError<R>>,
-    what: &str,
-) -> R {
+fn recover_poisoned_lock<R>(locked: Result<R, std::sync::PoisonError<R>>, what: &str) -> R {
     match locked {
         Ok(held) => held,
         Err(poisoned) => {
             logger::error(
                 "poisoned-lock",
-                &format!("{} lock was poisoned by a panicking thread — recovering it and continuing", what),
+                &format!(
+                    "{} lock was poisoned by a panicking thread — recovering it and continuing",
+                    what
+                ),
             );
             poisoned.into_inner()
         }
@@ -353,7 +359,8 @@ async fn send_upstream_retry<F>(
     retries: u32,
     build: F,
 ) -> (Result<reqwest::Response, reqwest::Error>, u32)
-    where F: Fn() -> reqwest::RequestBuilder
+where
+    F: Fn() -> reqwest::RequestBuilder,
 {
     let attempts = retries.saturating_add(1);
     let mut last_err: Option<reqwest::Error> = None;
@@ -371,7 +378,10 @@ async fn send_upstream_retry<F>(
                         "upstream-retry",
                         &format!(
                             "transport failure (attempt {}/{}): {} — retrying in {}s",
-                            attempt, attempts, e, delay.as_secs()
+                            attempt,
+                            attempts,
+                            e,
+                            delay.as_secs()
                         ),
                     );
                     tokio::time::sleep(delay).await;
@@ -421,15 +431,17 @@ async fn throttle_model(
                     MODEL_THROTTLE_TIMEOUT.as_secs()
                 ),
             );
-            Err(Box::new((
-                StatusCode::SERVICE_UNAVAILABLE,
-                [("retry-after", MODEL_THROTTLE_RETRY_AFTER)],
-                format!(
-                    "Model {} is busy (limit={} concurrent). Retry after {}s",
-                    model, limit, MODEL_THROTTLE_RETRY_AFTER
-                ),
-            )
-                .into_response()))
+            Err(Box::new(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", MODEL_THROTTLE_RETRY_AFTER)],
+                    format!(
+                        "Model {} is busy (limit={} concurrent). Retry after {}s",
+                        model, limit, MODEL_THROTTLE_RETRY_AFTER
+                    ),
+                )
+                    .into_response(),
+            ))
         }
     }
 }
@@ -525,10 +537,15 @@ fn anthropic_content_text(content: &Value) -> String {
             .iter()
             .filter_map(|p| {
                 if p.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    p.get("text").and_then(|t| t.as_str()).map(|s| s.to_string())
+                    p.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.to_string())
                 } else {
                     // Keep a short stub for non-text parts so the role is clear.
-                    Some(format!("[{}]", p.get("type").and_then(|t| t.as_str()).unwrap_or("part")))
+                    Some(format!(
+                        "[{}]",
+                        p.get("type").and_then(|t| t.as_str()).unwrap_or("part")
+                    ))
                 }
             })
             .collect::<Vec<_>>()
@@ -560,7 +577,7 @@ fn truncate_anthropic_classifier_prompt(body: &mut Value, max_tokens: usize) {
     let before = messages.len();
     let mut kept: Vec<Value> = Vec::new();
     let mut used = system_tok.min(max_tokens / 4); // reserve most of the budget for the action
-    // Walk newest → oldest.
+                                                   // Walk newest → oldest.
     for msg in messages.iter().rev() {
         let text = msg
             .get("content")
@@ -797,14 +814,17 @@ async fn main() {
     // configured (`model_catalog_json = "~/.codex/models.json"` in
     // ~/.codex/config.toml) — it is NOT `model_catalog.json`, so hardcoding
     // that name used to miss the file every time.
-    let catalog_path = cfg.model_catalog.clone()
-        .or_else(|| std::env::var("HOME").ok()
-            .map(|h| format!("{}/.codex/model_catalog.json", h)));
+    let catalog_path = cfg.model_catalog.clone().or_else(|| {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| format!("{}/.codex/model_catalog.json", h))
+    });
     let model_catalog: ModelCatalog = Arc::new(
         catalog_path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .as_ref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
+            .as_ref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok()),
     );
     if model_catalog.is_some() {
         logger::info(
@@ -858,8 +878,14 @@ async fn main() {
         // limit is 2MB, which causes "413 Payload Too Large" errors that
         // manifest as "stream disconnected before completion" in codex.
         .layer(DefaultBodyLimit::max(50 * 1024 * 1024)) // 50 MB
-        .layer(middleware::from_fn_with_state(state.clone(), conn_id_middleware))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            conn_id_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         // Fallback routes for codex's hardcoded ChatGPT-style base URL
         // (https://chatgpt.com/backend-api/codex). Only used if someone
         // configures base_url as http://localhost:8317/backend-api/codex
@@ -967,11 +993,11 @@ async fn main() {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-        .with_graceful_shutdown(async move {
-            shutdown_token.cancelled().await;
-        })
-        .await
-        .expect("Server error");
+    .with_graceful_shutdown(async move {
+        shutdown_token.cancelled().await;
+    })
+    .await
+    .expect("Server error");
 }
 
 /// Estimate the total token count of a Chat Completions payload.
@@ -1127,10 +1153,7 @@ fn json_byte_len(v: &Value) -> usize {
 /// insertion order) — only the bound is guaranteed.
 ///
 /// This is a pure function (no I/O) so it can be unit-tested directly.
-fn resolve_conn_id(
-    cache: &mut std::collections::HashMap<String, String>,
-    key: &str,
-) -> String {
+fn resolve_conn_id(cache: &mut std::collections::HashMap<String, String>, key: &str) -> String {
     if let Some(id) = cache.get(key) {
         return id.clone();
     }
@@ -1170,7 +1193,8 @@ async fn conn_id_middleware(
 ) -> Response {
     let key = peer.to_string();
     let conn_id = {
-        let mut cache = recover_poisoned_lock(state.conn_id_cache.lock(), "peer->connection-id cache");
+        let mut cache =
+            recover_poisoned_lock(state.conn_id_cache.lock(), "peer->connection-id cache");
         resolve_conn_id(&mut cache, &key)
     };
     logger::set_conn_id(&conn_id, next.run(request)).await
@@ -1181,11 +1205,7 @@ async fn conn_id_middleware(
 /// list. Skips authentication for /health. If no API keys are configured,
 /// authentication is disabled (backward compatibility). Also enforces per-IP
 /// rate limiting.
-async fn auth_middleware(
-    State(state): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Response {
+async fn auth_middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
 
     // Skip auth for health checks
@@ -1226,10 +1246,7 @@ async fn auth_middleware(
             if state.cfg.api_keys.iter().any(|k| k == key) {
                 next.run(request).await
             } else {
-                logger::warn(
-                    "auth",
-                    &format!("Invalid API key from IP: {}", client_ip),
-                );
+                logger::warn("auth", &format!("Invalid API key from IP: {}", client_ip));
                 (StatusCode::UNAUTHORIZED, "Invalid API key").into_response()
             }
         }
@@ -1238,7 +1255,10 @@ async fn auth_middleware(
                 "auth",
                 &format!("Missing Authorization header from IP: {}", client_ip),
             );
-            (StatusCode::UNAUTHORIZED, "Missing or invalid Authorization header")
+            (
+                StatusCode::UNAUTHORIZED,
+                "Missing or invalid Authorization header",
+            )
                 .into_response()
         }
     }
@@ -1249,25 +1269,25 @@ pub async fn handle_models(State(state): State<AppState>) -> impl IntoResponse {
     let all_models = state.cfg.all_models();
     let mut models: Vec<Value> = Vec::with_capacity(all_models.len());
     for (alias, _name) in &all_models {
-            // Same lookup the overflow guard uses, so /v1/models and the
-            // 400-on-overflow path can never advertise different windows.
-            let context_length = state.cfg.model_context_window(alias);
-            let mut entry = json!({
-                "id": alias,
-                "object": "model",
-                "created": 1700000000,
-                "owned_by": "vllm",
-            });
-            if let Some(ctx) = context_length {
-                entry["context_length"] = json!(ctx);
-            }
-            if let Some(tags) = state.cfg.model_tags(alias) {
-                entry["tags"] = json!(tags);
-            }
-            if let Some(mods) = state.cfg.model_input_modalities(alias) {
-                entry["input_modalities"] = json!(mods);
-            }
-            models.push(entry);
+        // Same lookup the overflow guard uses, so /v1/models and the
+        // 400-on-overflow path can never advertise different windows.
+        let context_length = state.cfg.model_context_window(alias);
+        let mut entry = json!({
+            "id": alias,
+            "object": "model",
+            "created": 1700000000,
+            "owned_by": "vllm",
+        });
+        if let Some(ctx) = context_length {
+            entry["context_length"] = json!(ctx);
+        }
+        if let Some(tags) = state.cfg.model_tags(alias) {
+            entry["tags"] = json!(tags);
+        }
+        if let Some(mods) = state.cfg.model_input_modalities(alias) {
+            entry["input_modalities"] = json!(mods);
+        }
+        models.push(entry);
     }
     Json(json!({"object": "list", "data": models}))
 }
@@ -1304,10 +1324,13 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
     // backend actually resolved to (the requested-vs-resolved pair).
     // Sampling params are recorded only when the client sent them (absent =
     // backend default, not zero).
-    otel::add_attrs(&cx, vec![
-        otel::kv("gen_ai.request.model", &model_alias),
-        otel::kv("gen_ai.response.model", &backend_model),
-    ]);
+    otel::add_attrs(
+        &cx,
+        vec![
+            otel::kv("gen_ai.request.model", &model_alias),
+            otel::kv("gen_ai.response.model", &backend_model),
+        ],
+    );
     otel::add_attrs(&cx, otel::sampling_attrs(&request_json));
 
     // Per-model concurrency throttle — hold spot for the whole upstream call.
@@ -1371,8 +1394,8 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
     }
 
     // Get auth token
-        let upstream = state.cfg.upstream_for(&backend_model);
-        let base_url = upstream.base_url;
+    let upstream = state.cfg.upstream_for(&backend_model);
+    let base_url = upstream.base_url;
     let url = format!("{}/chat/completions", base_url);
 
     logger::info(
@@ -1380,35 +1403,45 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
         &format!("POST {} model={} stream={}", url, backend_model, is_stream),
     );
 
-    let up_cx = otel::client_span(&cx, &format!("chat {}", backend_model), vec![otel::kv("gen_ai.request.model", &backend_model)]);
-    let (resp_result, upstream_attempts) = send_upstream_retry(
-        state.cfg.request_retry,
-        || {
-            let req = state
-                .http_client
-                .post(&url)
-
-                .header("Accept", "text/event-stream");
-                let req = if let Some(k) = upstream.api_key.clone() { req.header("Authorization", format!("Bearer {}", k)) } else { req };
-                req
-                .json(&cc_payload)
-        },
-    ).await;
+    let up_cx = otel::client_span(
+        &cx,
+        &format!("chat {}", backend_model),
+        vec![otel::kv("gen_ai.request.model", &backend_model)],
+    );
+    let (resp_result, upstream_attempts) = send_upstream_retry(state.cfg.request_retry, || {
+        let req = state
+            .http_client
+            .post(&url)
+            .header("Accept", "text/event-stream");
+        let req = if let Some(k) = upstream.api_key.clone() {
+            req.header("Authorization", format!("Bearer {}", k))
+        } else {
+            req
+        };
+        req.json(&cc_payload)
+    })
+    .await;
     // OTel: mark the upstream child span red on transport failure or a
     // non-2xx upstream status — the first red span names the broken layer.
     match &resp_result {
         Err(e) => otel::mark_error(&up_cx, &format!("upstream transport error: {}", e)),
-        Ok(r) if !r.status().is_success() =>
-            otel::mark_error(&up_cx, &format!("upstream returned {}", r.status())),
+        Ok(r) if !r.status().is_success() => {
+            otel::mark_error(&up_cx, &format!("upstream returned {}", r.status()))
+        }
         Ok(_) => {}
     }
     // OTel: how many tries the retry loop used — attempt count on the span.
     otel::add_attrs(&up_cx, otel::attempt_attrs(upstream_attempts));
-        let resp = match resp_result
-    {
+    let resp = match resp_result {
         Ok(r) => r,
         Err(e) => {
-            logger::error("responses", &format!("Upstream error after {} attempt(s): {}", upstream_attempts, e));
+            logger::error(
+                "responses",
+                &format!(
+                    "Upstream error after {} attempt(s): {}",
+                    upstream_attempts, e
+                ),
+            );
             return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
         }
     };
@@ -1446,7 +1479,7 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
         let retry_client = state.http_client.clone();
         let retry_url = url.clone();
         let retry_api_key = upstream.api_key.clone();
-            let retry_request = cc_payload.clone();
+        let retry_request = cc_payload.clone();
 
         // Use a channel so we can detect client disconnects.  When the
         // client (codex) drops the connection — e.g. when the user clicks
@@ -1466,196 +1499,203 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
         // Spawn the upstream reader task
         tokio::spawn(async move {
             let inner = async move {
-            let mut stream = byte_stream;
-            let mut buffer = String::new();
-            // Read cursor: bytes before this offset have already been
-            // processed. Instead of drain(..pos+1) which shifts all
-            // remaining bytes left (O(n²) for n lines), we advance the
-            // cursor and compact only once per chunk.
-            let mut read_pos: usize = 0;
-            // SSE keepalive: send a comment line every 15 seconds while
-            // waiting for upstream data.  This prevents the HTTP connection
-            // from timing out when the backend takes a long time to process
-            // large resumed session contexts (60+ seconds).
-            let mut sse_keepalive = tokio::time::interval(Duration::from_secs(15));
-            sse_keepalive.tick().await; // consume immediate first tick
+                let mut stream = byte_stream;
+                let mut buffer = String::new();
+                // Read cursor: bytes before this offset have already been
+                // processed. Instead of drain(..pos+1) which shifts all
+                // remaining bytes left (O(n²) for n lines), we advance the
+                // cursor and compact only once per chunk.
+                let mut read_pos: usize = 0;
+                // SSE keepalive: send a comment line every 15 seconds while
+                // waiting for upstream data.  This prevents the HTTP connection
+                // from timing out when the backend takes a long time to process
+                // large resumed session contexts (60+ seconds).
+                let mut sse_keepalive = tokio::time::interval(Duration::from_secs(15));
+                sse_keepalive.tick().await; // consume immediate first tick
 
-            loop {
-                tokio::select! {
-                      // Poll upstream for next chunk
-                      chunk_result = stream.next() => {
-                          match chunk_result {
-                              Some(Ok(chunk)) => {
-                                 buffer.push_str(&String::from_utf8_lossy(&chunk));
-                                 while let Some(rel_pos) = buffer[read_pos..].find('\n') {
-                                      let pos = read_pos + rel_pos;
-                                      // Defer `[DONE]`: process_line() turns it into
-                                      // flush_and_complete(), which emits response.completed. That must
-                                      // happen AFTER the dropped-tool-call recovery below, or the
-                                      // recovered function_call lands after the response is complete.
-                                      if buffer[read_pos..pos].trim() == "data: [DONE]" {
+                loop {
+                    tokio::select! {
+                          // Poll upstream for next chunk
+                          chunk_result = stream.next() => {
+                              match chunk_result {
+                                  Some(Ok(chunk)) => {
+                                     buffer.push_str(&String::from_utf8_lossy(&chunk));
+                                     while let Some(rel_pos) = buffer[read_pos..].find('\n') {
+                                          let pos = read_pos + rel_pos;
+                                          // Defer `[DONE]`: process_line() turns it into
+                                          // flush_and_complete(), which emits response.completed. That must
+                                          // happen AFTER the dropped-tool-call recovery below, or the
+                                          // recovered function_call lands after the response is complete.
+                                          if buffer[read_pos..pos].trim() == "data: [DONE]" {
+                                              read_pos = pos + 1;
+                                              continue;
+                                          }
+                                          let events = translator.process_line(&buffer[read_pos..pos]);
                                           read_pos = pos + 1;
-                                          continue;
-                                      }
-                                      let events = translator.process_line(&buffer[read_pos..pos]);
-                                      read_pos = pos + 1;
-                                     for event in events {
-                                         if tx.send(Ok(axum::body::Bytes::from(event.into_bytes()))).await.is_err() {
-                                             // Client disconnected — stop reading upstream
-                                             upstream_cancel.cancel();
-                                              return;
+                                         for event in events {
+                                             if tx.send(Ok(axum::body::Bytes::from(event.into_bytes()))).await.is_err() {
+                                                 // Client disconnected — stop reading upstream
+                                                 upstream_cancel.cancel();
+                                                  return;
+                                              }
                                           }
                                       }
+                                      // Compact: remove processed bytes once per chunk
+                                      // instead of once per line via drain().
+                                      if read_pos > 0 {
+                                          buffer.drain(..read_pos);
+                                          read_pos = 0;
+                                      }
                                   }
-                                  // Compact: remove processed bytes once per chunk
-                                  // instead of once per line via drain().
-                                  if read_pos > 0 {
-                                      buffer.drain(..read_pos);
-                                      read_pos = 0;
+                                  Some(Err(e)) => {
+                                      logger::error("responses", &format!("Stream error: {}", e));
+                                      break;
                                   }
+                                  None => break, // upstream finished
                               }
-                              Some(Err(e)) => {
-                                  logger::error("responses", &format!("Stream error: {}", e));
-                                  break;
-                              }
-                              None => break, // upstream finished
                           }
-                      }
-                     // SSE keepalive: send comment to keep connection alive
-                     _ = sse_keepalive.tick() => {
-                         // SSE comments start with ':' and are ignored by clients
-                         // but keep the TCP connection alive
-                          if tx.send(Ok(KEEPALIVE_BYTES.clone())).await.is_err() {
+                         // SSE keepalive: send comment to keep connection alive
+                         _ = sse_keepalive.tick() => {
+                             // SSE comments start with ':' and are ignored by clients
+                             // but keep the TCP connection alive
+                              if tx.send(Ok(KEEPALIVE_BYTES.clone())).await.is_err() {
+                                 return;
+                             }
+                         }
+                          // Client disconnect detected via cancellation
+                         _ = upstream_cancel.cancelled() => {
+                             logger::info("responses", "Client disconnected, aborting upstream stream");
                              return;
                          }
-                     }
-                      // Client disconnect detected via cancellation
-                     _ = upstream_cancel.cancelled() => {
-                         logger::info("responses", "Client disconnected, aborting upstream stream");
-                         return;
-                     }
-                     // Server shutdown — stop streaming gracefully
-                     _ = server_shutdown.cancelled() => {
-                         logger::info("responses", "Server shutting down, aborting upstream stream");
-                         return;
-                     }
+                         // Server shutdown — stop streaming gracefully
+                         _ = server_shutdown.cancelled() => {
+                             logger::info("responses", "Server shutting down, aborting upstream stream");
+                             return;
+                         }
+                    }
                 }
-            }
 
-           // Flush remaining buffer
-           if read_pos < buffer.len() && !buffer[read_pos..].trim().is_empty() {
-               // `[DONE]` is deferred to the post-loop path so the
-               // dropped-tool-call recovery runs before response.completed.
-               let events = if buffer[read_pos..].trim() == "data: [DONE]" {
-                   Vec::new()
-               } else {
-                   translator.process_line(&buffer[read_pos..])
-               };
-               for event in events {
-                   if tx
-                       .send(Ok(axum::body::Bytes::from(event.into_bytes())))
-                       .await
-                       .is_err()
-                   {
-                       return;
-                   }
-               }
-           }
+                // Flush remaining buffer
+                if read_pos < buffer.len() && !buffer[read_pos..].trim().is_empty() {
+                    // `[DONE]` is deferred to the post-loop path so the
+                    // dropped-tool-call recovery runs before response.completed.
+                    let events = if buffer[read_pos..].trim() == "data: [DONE]" {
+                        Vec::new()
+                    } else {
+                        translator.process_line(&buffer[read_pos..])
+                    };
+                    for event in events {
+                        if tx
+                            .send(Ok(axum::body::Bytes::from(event.into_bytes())))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
 
-           // If the translator detected an in-stream upstream error (e.g.
-           // vLLM returned `{"message":"upstream error","code":503}` as a
-           // `data:` line), surface it as an error event instead of letting
-           // the [DONE] flush emit a successful response.completed. Without
-           // this, codex treats the turn as completed-but-empty (end_turn,
-           // 0 tokens, usage 0%) and the user sees no response.
-           if let Some((code, msg)) = translator.upstream_error() {
-               logger::error("responses", &format!(
+                // If the translator detected an in-stream upstream error (e.g.
+                // vLLM returned `{"message":"upstream error","code":503}` as a
+                // `data:` line), surface it as an error event instead of letting
+                // the [DONE] flush emit a successful response.completed. Without
+                // this, codex treats the turn as completed-but-empty (end_turn,
+                // 0 tokens, usage 0%) and the user sees no response.
+                if let Some((code, msg)) = translator.upstream_error() {
+                    logger::error("responses", &format!(
                    "Upstream in-stream error (code={}) — sending error event instead of response.completed: {}",
                    code, &msg[..msg.len().min(300)]
                ));
-               let err_payload = json!({
-                   "type": "error",
-                   "status": code,
-                   "error": {
-                       "message": format!("Upstream error ({}): {}", code, msg)
-                   }
-               });
-               let err_event = format!("event: error\ndata: {}\n\n", err_payload);
-               if tx.send(Ok(axum::body::Bytes::from(err_event.into_bytes()))).await.is_err() {
-                   return;
-               }
-              // Do NOT send [DONE] / response.completed — the error event
-              // above signals codex to retry/fallback.
-              return;
-          }
+                    let err_payload = json!({
+                        "type": "error",
+                        "status": code,
+                        "error": {
+                            "message": format!("Upstream error ({}): {}", code, msg)
+                        }
+                    });
+                    let err_event = format!("event: error\ndata: {}\n\n", err_payload);
+                    if tx
+                        .send(Ok(axum::body::Bytes::from(err_event.into_bytes())))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // Do NOT send [DONE] / response.completed — the error event
+                    // above signals codex to retry/fallback.
+                    return;
+                }
 
-          // If the upstream stream ended without a finish_reason (silent
-          // stall, connection drop), emit an error event instead of
-          // response.completed. Without this, the proxy synthesizes a
-          // completed response with end_turn=true, and Codex treats the
-          // truncated stream as a complete turn.
-          if !translator.has_finish_reason() {
-              logger::error("responses", "Upstream stream ended without finish_reason — sending error instead of response.completed");
-              let err_payload = json!({
-                  "type": "error",
-                  "status": 502,
-                  "error": {
-                      "message": "Upstream stream ended without completion signal — response may be truncated"
-                  }
-              });
-              let err_event = format!("event: error\ndata: {}\n\n", err_payload);
-              if tx.send(Ok(axum::body::Bytes::from(err_event.into_bytes()))).await.is_err() {
-                  return;
-              }
-              return;
-          }
+                // If the upstream stream ended without a finish_reason (silent
+                // stall, connection drop), emit an error event instead of
+                // response.completed. Without this, the proxy synthesizes a
+                // completed response with end_turn=true, and Codex treats the
+                // truncated stream as a complete turn.
+                if !translator.has_finish_reason() {
+                    logger::error("responses", "Upstream stream ended without finish_reason — sending error instead of response.completed");
+                    let err_payload = json!({
+                        "type": "error",
+                        "status": 502,
+                        "error": {
+                            "message": "Upstream stream ended without completion signal — response may be truncated"
+                        }
+                    });
+                    let err_event = format!("event: error\ndata: {}\n\n", err_payload);
+                    if tx
+                        .send(Ok(axum::body::Bytes::from(err_event.into_bytes())))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    return;
+                }
 
-          // Same dropped-tool-call recovery as /v1/messages: GLM-5.2 silently
-          // discards streamed tool calls with empty arguments (codex's
-          // `get_goal`), so re-run the request non-streaming and splice the
-          // tool call in before completing the response.
-          if retry_noargs_tool_call
-              && translator.should_retry_non_streaming(NOARGS_RETRY_MAX_TEXT)
-          {
-              if let Some(message) =
-                  retry_non_streaming(
-                      &retry_client,
-                      &retry_url,
-                      &retry_request,
-                      retry_api_key.as_deref(),
-                  )
-                      .await
-              {
-                  let events = translator.inject_tool_calls_from_message(&message);
-                  if !events.is_empty() {
-                      logger::info(
-                          "responses",
-                          "Recovered a dropped tool call via a non-streaming re-run",
-                      );
-                      for event in events {
-                          if tx
-                              .send(Ok(axum::body::Bytes::from(event.into_bytes())))
-                              .await
-                              .is_err()
-                          {
-                              return;
-                          }
-                      }
-                  }
-              }
-          }
+                // Same dropped-tool-call recovery as /v1/messages: GLM-5.2 silently
+                // discards streamed tool calls with empty arguments (codex's
+                // `get_goal`), so re-run the request non-streaming and splice the
+                // tool call in before completing the response.
+                if retry_noargs_tool_call
+                    && translator.should_retry_non_streaming(NOARGS_RETRY_MAX_TEXT)
+                {
+                    if let Some(message) = retry_non_streaming(
+                        &retry_client,
+                        &retry_url,
+                        &retry_request,
+                        retry_api_key.as_deref(),
+                    )
+                    .await
+                    {
+                        let events = translator.inject_tool_calls_from_message(&message);
+                        if !events.is_empty() {
+                            logger::info(
+                                "responses",
+                                "Recovered a dropped tool call via a non-streaming re-run",
+                            );
+                            for event in events {
+                                if tx
+                                    .send(Ok(axum::body::Bytes::from(event.into_bytes())))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
 
-          // Send [DONE]
-          let events = translator.process_line("data: [DONE]");
-          for event in events {
-              if tx
-                  .send(Ok(axum::body::Bytes::from(event.into_bytes())))
-                  .await
-                  .is_err()
-              {
-                  return;
-              }
-          }
+                // Send [DONE]
+                let events = translator.process_line("data: [DONE]");
+                for event in events {
+                    if tx
+                        .send(Ok(axum::body::Bytes::from(event.into_bytes())))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
             };
             // Re-scope the conn_id so log lines in the spawned task
             // share the same UUID as the parent request handler.
@@ -2557,10 +2597,7 @@ fn rewrite_reasoning_to_content(line: &str) -> String {
             if let Some(delta) = choice.get_mut("delta").and_then(|d| d.as_object_mut()) {
                 if let Some(reasoning) = delta.remove("reasoning") {
                     // Move reasoning → content (append if content already exists)
-                    let existing = delta
-                        .get("content")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("");
+                    let existing = delta.get("content").and_then(|c| c.as_str()).unwrap_or("");
                     let reasoning_str = reasoning.as_str().unwrap_or("");
                     let combined = format!("{}{}", existing, reasoning_str);
                     delta.insert("content".to_string(), json!(combined));
@@ -2725,10 +2762,13 @@ pub async fn handle_chat_completions(
     let backend_model = state.cfg.resolve_model(&model);
 
     // gen_ai conventions: requested alias vs the backend it resolves to.
-    otel::add_attrs(&cx, vec![
-        otel::kv("gen_ai.request.model", &model),
-        otel::kv("gen_ai.response.model", &backend_model),
-    ]);
+    otel::add_attrs(
+        &cx,
+        vec![
+            otel::kv("gen_ai.request.model", &model),
+            otel::kv("gen_ai.response.model", &backend_model),
+        ],
+    );
     otel::add_attrs(&cx, otel::sampling_attrs(&request_json));
 
     // Per-model concurrency throttle — hold spot for the whole upstream call.
@@ -2855,8 +2895,8 @@ pub async fn handle_chat_completions(
         return resp;
     }
 
-        let upstream = state.cfg.upstream_for(&backend_model);
-        let base_url = upstream.base_url;
+    let upstream = state.cfg.upstream_for(&backend_model);
+    let base_url = upstream.base_url;
     let url = format!("{}/chat/completions", base_url);
 
     logger::info(
@@ -2891,15 +2931,14 @@ pub async fn handle_chat_completions(
         // "Value looks like object, but can't find closing '}' symbol" → 400 →
         // skill-extract dead-letters. Mirror of the response-path normalization
         // (which stringifies object→string); here parse string→object.
-        let raw_messages = request_json
-            .get("messages")
-            .cloned()
-            .unwrap_or(json!([]));
+        let raw_messages = request_json.get("messages").cloned().unwrap_or(json!([]));
         let native_messages: Value = if let Some(arr) = raw_messages.as_array() {
-            let out: Vec<Value> = arr.iter().map(|msg| {
-                let mut m = msg.clone();
-                if let Some(tcs) = m.get("tool_calls").and_then(|t| t.as_array()) {
-                    let normalized: Vec<Value> = tcs.iter().map(|tc| {
+            let out: Vec<Value> = arr
+                .iter()
+                .map(|msg| {
+                    let mut m = msg.clone();
+                    if let Some(tcs) = m.get("tool_calls").and_then(|t| t.as_array()) {
+                        let normalized: Vec<Value> = tcs.iter().map(|tc| {
                         let e = tc.clone();
                         if let Some(fnv) = e.clone().get("function").and_then(|f| f.as_object()) {
                             if let Some(args) = fnv.get("arguments") {
@@ -2918,10 +2957,11 @@ pub async fn handle_chat_completions(
                         }
                         e
                     }).collect();
-                    m["tool_calls"] = json!(normalized);
-                }
-                m
-            }).collect();
+                        m["tool_calls"] = json!(normalized);
+                    }
+                    m
+                })
+                .collect();
             json!(out)
         } else {
             raw_messages
@@ -2972,20 +3012,21 @@ pub async fn handle_chat_completions(
 
         logger::info(
             "chat",
-            &format!("Ollama native POST {} model={} think={}", native_url, backend_model, thinking_enabled),
+            &format!(
+                "Ollama native POST {} model={} think={}",
+                native_url, backend_model, thinking_enabled
+            ),
         );
 
-        let (nresp, _native_attempts) = send_upstream_retry(
-            state.cfg.request_retry,
-            || {
-                let nreq = state.http_client.post(&native_url).json(&native_body);
-                if let Some(k) = upstream.api_key.clone() {
-                    nreq.header("Authorization", format!("Bearer {}", k))
-                } else {
-                    nreq
-                }
-            },
-        ).await;
+        let (nresp, _native_attempts) = send_upstream_retry(state.cfg.request_retry, || {
+            let nreq = state.http_client.post(&native_url).json(&native_body);
+            if let Some(k) = upstream.api_key.clone() {
+                nreq.header("Authorization", format!("Bearer {}", k))
+            } else {
+                nreq
+            }
+        })
+        .await;
         match nresp {
             Ok(r) => {
                 let status = r.status();
@@ -3052,14 +3093,14 @@ pub async fn handle_chat_completions(
                             }),
                         });
                         let body_bytes = serde_json::to_vec(&openai).unwrap_or_default();
-                        return (
-                            StatusCode::OK,
-                            axum::body::Bytes::from(body_bytes),
-                        )
+                        return (StatusCode::OK, axum::body::Bytes::from(body_bytes))
                             .into_response();
                     }
                     Err(e) => {
-                        logger::error("chat", &format!("Ollama native response unparseable: {}", e));
+                        logger::error(
+                            "chat",
+                            &format!("Ollama native response unparseable: {}", e),
+                        );
                         return (
                             StatusCode::BAD_GATEWAY,
                             format!("Ollama native parse error: {}", e),
@@ -3079,26 +3120,32 @@ pub async fn handle_chat_completions(
         }
     }
 
-    let up_cx = otel::client_span(&cx, &format!("chat {}", backend_model), vec![otel::kv("gen_ai.request.model", &backend_model)]);
-    let (resp, cc_attempts) = send_upstream_retry(
-        state.cfg.request_retry,
-        || {
-            let req = state
-                .http_client
-                .post(&url)
-
-                .header("Accept", "text/event-stream")
-                .json(&request_json);
-                let req = if let Some(k) = upstream.api_key.clone() { req.header("Authorization", format!("Bearer {}", k)) } else { req };
-                req
-        },
-    ).await;
+    let up_cx = otel::client_span(
+        &cx,
+        &format!("chat {}", backend_model),
+        vec![otel::kv("gen_ai.request.model", &backend_model)],
+    );
+    let (resp, cc_attempts) = send_upstream_retry(state.cfg.request_retry, || {
+        let req = state
+            .http_client
+            .post(&url)
+            .header("Accept", "text/event-stream")
+            .json(&request_json);
+        let req = if let Some(k) = upstream.api_key.clone() {
+            req.header("Authorization", format!("Bearer {}", k))
+        } else {
+            req
+        };
+        req
+    })
+    .await;
     // OTel: mark the upstream child span red on transport failure or a
     // non-2xx upstream status — the first red span names the broken layer.
     match &resp {
         Err(e) => otel::mark_error(&up_cx, &format!("upstream transport error: {}", e)),
-        Ok(r) if !r.status().is_success() =>
-            otel::mark_error(&up_cx, &format!("upstream returned {}", r.status())),
+        Ok(r) if !r.status().is_success() => {
+            otel::mark_error(&up_cx, &format!("upstream returned {}", r.status()))
+        }
         Ok(_) => {}
     }
     // OTel: how many tries the retry loop used — attempt count on the span.
@@ -3137,203 +3184,212 @@ pub async fn handle_chat_completions(
                 let conn_id = logger::current_conn_id();
                 tokio::spawn(async move {
                     let inner = async {
-                   let mut stream = stream;
-                   let mut buffer = String::new();
-                   let mut read_pos: usize = 0;
-                   let mut sse_keepalive = tokio::time::interval(Duration::from_secs(15));
-                   sse_keepalive.tick().await; // consume immediate first tick
-                   // In-stream error detection: vLLM/TGI backends sometimes return
-                   // error objects (e.g. {"error":{"message":"...","code":429}}) as
-                   // `data:` lines with no `choices` key. Without this, the
-                   // passthrough forwards them verbatim and the client
-                   // silently skips them, then treats the stream end as a successful
-                   // empty response → premature end_turn. When detected, we inject
-                   // an SSE error event so the client can retry/fallback.
-                   let mut upstream_error: Option<(u16, String)> = None;
-                   // Thinking-only guard state: GLM-5.x with thinking enabled
-                   // streams the ENTIRE response via `delta.reasoning` and emits
-                   // no `delta.content` (or only whitespace). The rewrite below
-                   // promotes that reasoning to `content`, so to the client the
-                   // turn looks like a (short) real answer followed by
-                   // finish_reason=stop → end_turn. Detect the "reasoning but
-                   // never any real content/tool call" case and, at stream end,
-                   // inject an error event instead of a clean [DONE] so the
-                   // client retries/falls back instead of ending the turn on a
-                   // thinking trace. See also the non-streaming branch below.
-                   let mut saw_reasoning = false;
-                   let mut saw_real_content = false;
-                   let mut saw_tool_calls = false;
-                   let mut pending_done = false;
+                        let mut stream = stream;
+                        let mut buffer = String::new();
+                        let mut read_pos: usize = 0;
+                        let mut sse_keepalive = tokio::time::interval(Duration::from_secs(15));
+                        sse_keepalive.tick().await; // consume immediate first tick
+                                                    // In-stream error detection: vLLM/TGI backends sometimes return
+                                                    // error objects (e.g. {"error":{"message":"...","code":429}}) as
+                                                    // `data:` lines with no `choices` key. Without this, the
+                                                    // passthrough forwards them verbatim and the client
+                                                    // silently skips them, then treats the stream end as a successful
+                                                    // empty response → premature end_turn. When detected, we inject
+                                                    // an SSE error event so the client can retry/fallback.
+                        let mut upstream_error: Option<(u16, String)> = None;
+                        // Thinking-only guard state: GLM-5.x with thinking enabled
+                        // streams the ENTIRE response via `delta.reasoning` and emits
+                        // no `delta.content` (or only whitespace). The rewrite below
+                        // promotes that reasoning to `content`, so to the client the
+                        // turn looks like a (short) real answer followed by
+                        // finish_reason=stop → end_turn. Detect the "reasoning but
+                        // never any real content/tool call" case and, at stream end,
+                        // inject an error event instead of a clean [DONE] so the
+                        // client retries/falls back instead of ending the turn on a
+                        // thinking trace. See also the non-streaming branch below.
+                        let mut saw_reasoning = false;
+                        let mut saw_real_content = false;
+                        let mut saw_tool_calls = false;
+                        let mut pending_done = false;
 
-                   loop {
-                       tokio::select! {
-                           chunk_result = stream.next() => {
-                               match chunk_result {
-                                   Some(Ok(chunk)) => {
-                                       buffer.push_str(&String::from_utf8_lossy(&chunk));
-                                      while let Some(rel_pos) = buffer[read_pos..].find('\n') {
-                                          let pos = read_pos + rel_pos;
-                                          let line = &buffer[read_pos..pos];
-                                          read_pos = pos + 1;
-                                          // Check for in-stream upstream errors BEFORE
-                                          // forwarding the line. This mirrors the
-                                          // /v1/responses path's extract_upstream_error
-                                          // detection so the client (which uses this
-                                          // passthrough) gets the same error surfacing
-                                          // as codex-acp.
-                                          if upstream_error.is_none() {
-                                              if let Some(stripped) = line.trim().strip_prefix("data: ") {
-                                                  if stripped != "[DONE]" {
-                                                      if let Ok(parsed) = serde_json::from_str::<Value>(stripped) {
-                                                          if let Some((code, msg)) = translate_response::extract_upstream_error(&parsed) {
-                                                              logger::error(
-                                                                  "chat",
-                                                                  &format!(
-                                                                      "Upstream in-stream error (code={}) — injecting SSE error event: {}",
-                                                                      code, &msg[..msg.len().min(300)]
-                                                                  ),
-                                                              );
-                                                              upstream_error = Some((code, msg));
-                                                              // Don't forward the error object — the
-                                                              // client would skip it (no `choices`).
-                                                              continue;
-                                                          }
-                                                      }
-                                                  }
-                                              }
-                                          }
-                                          let output = if thinking_enabled {
-                                              rewrite_reasoning_to_content(line)
-                                          } else {
-                                              line.to_string()
-                                          };
-                                          if !pending_done {
-                                              // Defer `[DONE]` until the end of the
-                                              // stream so the empty-stream guard can
-                                              // inject an error before the client sees
-                                              // a clean completion. This applies to
-                                              // BOTH thinking and non-thinking paths —
-                                              // vLLM sometimes returns a completely
-                                              // empty stream (just [DONE]) on
-                                              // high-context requests, and without
-                                              // deferring [DONE] the client treats it
-                                              // as a successful empty response.
-                                              if output.trim() == "data: [DONE]" {
-                                                  pending_done = true;
-                                                  continue;
-                                              }
-                                              // Classify the raw line (for both
-                                              // thinking and non-thinking paths) so
-                                              // the end-of-stream guard knows whether
-                                              // any real content/tool_calls were sent.
-                                              if let Some(flags) = inspect_chat_delta(line) {
-                                                  if flags.has_reasoning {
-                                                      saw_reasoning = true;
-                                                  }
-                                                  if flags.has_content {
-                                                      saw_real_content = true;
-                                                  }
-                                                  if flags.has_tool_calls {
-                                                      saw_tool_calls = true;
-                                                  }
-                                              }
-                                          }
-                                           let framed = format!("{}\n", output);
-                                           if tx.send(Ok(axum::body::Bytes::from(framed))).await.is_err() {
-                                              return;
-                                          }
-                                      }
-                                       if read_pos > 0 {
-                                           buffer.drain(..read_pos);
-                                           read_pos = 0;
-                                       }
-                                   }
-                                   Some(Err(e)) => {
-                                       logger::error("chat", &format!("Stream error: {}", e));
-                                       break;
-                                   }
-                                   None => break,
-                               }
-                           }
-                           _ = sse_keepalive.tick() => {
-                               if tx.send(Ok(KEEPALIVE_BYTES.clone())).await.is_err() {
-                                   return;
-                               }
-                           }
-                       }
-                   }
-                   // Flush remaining buffer
-                  if read_pos < buffer.len() {
-                      let remaining = &buffer[read_pos..];
-                      if !remaining.trim().is_empty() {
-                          let output = if thinking_enabled {
-                              rewrite_reasoning_to_content(remaining)
-                          } else {
-                              remaining.to_string()
-                         };
-                         if !pending_done && output.trim() == "data: [DONE]" {
-                             pending_done = true;
-                         } else {
-                           let framed = format!("{}\n", output);
-                           let _ = tx.send(Ok(axum::body::Bytes::from(framed))).await;
-                          }
-                      }
-                  }
-                  // If an in-stream upstream error was detected, send an SSE
-                  // error event instead of letting the stream end silently.
-                  // Without this, the client sees a clean stream end with no
-                  // content and treats it as a successful empty response.
-                  if let Some((code, msg)) = upstream_error {
-                      let err_payload = json!({
-                          "type": "error",
-                          "status": code,
-                          "error": {
-                              "message": format!("Upstream error ({}): {}", code, msg)
-                          }
-                      });
-                      let err_event = format!("event: error\ndata: {}\n\n", err_payload);
-                     let _ = tx.send(Ok(axum::body::Bytes::from(err_event.into_bytes()))).await;
-                 } else if thinking_enabled && saw_reasoning && !saw_real_content && !saw_tool_calls {
-                      // Thinking-only stream: reasoning deltas were already
-                      // rewritten to content and forwarded, but the model never
-                      // produced a real answer or tool call. The client would
-                      // otherwise see a clean `[DONE]` and treat the turn as
-                      // complete (end_turn on a thinking trace). Inject an error
-                      // event instead so the client/CCR retry: the client throws on a
-                      // `data:` line with an `error` key and falls back to
-                      // directChat, whose non-streaming re-run hits the guard
-                      // below and returns 502 — triggering model fallback instead
-                      // of ending the turn.
-                      logger::error(
+                        loop {
+                            tokio::select! {
+                                chunk_result = stream.next() => {
+                                    match chunk_result {
+                                        Some(Ok(chunk)) => {
+                                            buffer.push_str(&String::from_utf8_lossy(&chunk));
+                                           while let Some(rel_pos) = buffer[read_pos..].find('\n') {
+                                               let pos = read_pos + rel_pos;
+                                               let line = &buffer[read_pos..pos];
+                                               read_pos = pos + 1;
+                                               // Check for in-stream upstream errors BEFORE
+                                               // forwarding the line. This mirrors the
+                                               // /v1/responses path's extract_upstream_error
+                                               // detection so the client (which uses this
+                                               // passthrough) gets the same error surfacing
+                                               // as codex-acp.
+                                               if upstream_error.is_none() {
+                                                   if let Some(stripped) = line.trim().strip_prefix("data: ") {
+                                                       if stripped != "[DONE]" {
+                                                           if let Ok(parsed) = serde_json::from_str::<Value>(stripped) {
+                                                               if let Some((code, msg)) = translate_response::extract_upstream_error(&parsed) {
+                                                                   logger::error(
+                                                                       "chat",
+                                                                       &format!(
+                                                                           "Upstream in-stream error (code={}) — injecting SSE error event: {}",
+                                                                           code, &msg[..msg.len().min(300)]
+                                                                       ),
+                                                                   );
+                                                                   upstream_error = Some((code, msg));
+                                                                   // Don't forward the error object — the
+                                                                   // client would skip it (no `choices`).
+                                                                   continue;
+                                                               }
+                                                           }
+                                                       }
+                                                   }
+                                               }
+                                               let output = if thinking_enabled {
+                                                   rewrite_reasoning_to_content(line)
+                                               } else {
+                                                   line.to_string()
+                                               };
+                                               if !pending_done {
+                                                   // Defer `[DONE]` until the end of the
+                                                   // stream so the empty-stream guard can
+                                                   // inject an error before the client sees
+                                                   // a clean completion. This applies to
+                                                   // BOTH thinking and non-thinking paths —
+                                                   // vLLM sometimes returns a completely
+                                                   // empty stream (just [DONE]) on
+                                                   // high-context requests, and without
+                                                   // deferring [DONE] the client treats it
+                                                   // as a successful empty response.
+                                                   if output.trim() == "data: [DONE]" {
+                                                       pending_done = true;
+                                                       continue;
+                                                   }
+                                                   // Classify the raw line (for both
+                                                   // thinking and non-thinking paths) so
+                                                   // the end-of-stream guard knows whether
+                                                   // any real content/tool_calls were sent.
+                                                   if let Some(flags) = inspect_chat_delta(line) {
+                                                       if flags.has_reasoning {
+                                                           saw_reasoning = true;
+                                                       }
+                                                       if flags.has_content {
+                                                           saw_real_content = true;
+                                                       }
+                                                       if flags.has_tool_calls {
+                                                           saw_tool_calls = true;
+                                                       }
+                                                   }
+                                               }
+                                                let framed = format!("{}\n", output);
+                                                if tx.send(Ok(axum::body::Bytes::from(framed))).await.is_err() {
+                                                   return;
+                                               }
+                                           }
+                                            if read_pos > 0 {
+                                                buffer.drain(..read_pos);
+                                                read_pos = 0;
+                                            }
+                                        }
+                                        Some(Err(e)) => {
+                                            logger::error("chat", &format!("Stream error: {}", e));
+                                            break;
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                _ = sse_keepalive.tick() => {
+                                    if tx.send(Ok(KEEPALIVE_BYTES.clone())).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        // Flush remaining buffer
+                        if read_pos < buffer.len() {
+                            let remaining = &buffer[read_pos..];
+                            if !remaining.trim().is_empty() {
+                                let output = if thinking_enabled {
+                                    rewrite_reasoning_to_content(remaining)
+                                } else {
+                                    remaining.to_string()
+                                };
+                                if !pending_done && output.trim() == "data: [DONE]" {
+                                    pending_done = true;
+                                } else {
+                                    let framed = format!("{}\n", output);
+                                    let _ = tx.send(Ok(axum::body::Bytes::from(framed))).await;
+                                }
+                            }
+                        }
+                        // If an in-stream upstream error was detected, send an SSE
+                        // error event instead of letting the stream end silently.
+                        // Without this, the client sees a clean stream end with no
+                        // content and treats it as a successful empty response.
+                        if let Some((code, msg)) = upstream_error {
+                            let err_payload = json!({
+                                "type": "error",
+                                "status": code,
+                                "error": {
+                                    "message": format!("Upstream error ({}): {}", code, msg)
+                                }
+                            });
+                            let err_event = format!("event: error\ndata: {}\n\n", err_payload);
+                            let _ = tx
+                                .send(Ok(axum::body::Bytes::from(err_event.into_bytes())))
+                                .await;
+                        } else if thinking_enabled
+                            && saw_reasoning
+                            && !saw_real_content
+                            && !saw_tool_calls
+                        {
+                            // Thinking-only stream: reasoning deltas were already
+                            // rewritten to content and forwarded, but the model never
+                            // produced a real answer or tool call. The client would
+                            // otherwise see a clean `[DONE]` and treat the turn as
+                            // complete (end_turn on a thinking trace). Inject an error
+                            // event instead so the client/CCR retry: the client throws on a
+                            // `data:` line with an `error` key and falls back to
+                            // directChat, whose non-streaming re-run hits the guard
+                            // below and returns 502 — triggering model fallback instead
+                            // of ending the turn.
+                            logger::error(
                           "chat",
                           "Thinking-only stream detected (reasoning, no content, no tool calls) — injecting error instead of [DONE]",
                       );
-                      let _ = tx.send(Ok(axum::body::Bytes::from(
-                          thinking_only_error_event().into_bytes(),
-                      )))
-                     .await;
-                 } else if !saw_real_content && !saw_tool_calls && !saw_reasoning {
-                     // Completely empty stream: vLLM returned no content deltas,
-                     // no reasoning, no tool_calls — just [DONE]. This happens
-                     // on high-context requests (150K+ tokens) when the model
-                     // fails to generate any output. Without this guard, the
-                     // client sees a clean stream end and treats it as a
-                     // successful empty response → premature end_turn.
-                     // Inject an error so the client retries/falls back.
-                     logger::error(
+                            let _ = tx
+                                .send(Ok(axum::body::Bytes::from(
+                                    thinking_only_error_event().into_bytes(),
+                                )))
+                                .await;
+                        } else if !saw_real_content && !saw_tool_calls && !saw_reasoning {
+                            // Completely empty stream: vLLM returned no content deltas,
+                            // no reasoning, no tool_calls — just [DONE]. This happens
+                            // on high-context requests (150K+ tokens) when the model
+                            // fails to generate any output. Without this guard, the
+                            // client sees a clean stream end and treats it as a
+                            // successful empty response → premature end_turn.
+                            // Inject an error so the client retries/falls back.
+                            logger::error(
                          "chat",
                          "Empty stream detected (no content, no reasoning, no tool_calls) — injecting error instead of [DONE]",
                      );
-                     let _ = tx.send(Ok(axum::body::Bytes::from(
-                         thinking_only_error_event().into_bytes(),
-                     )))
-                     .await;
-                 } else if pending_done {
-                      let _ = tx.send(Ok(axum::body::Bytes::from(
-                          "data: [DONE]\n\n".to_string().into_bytes(),
-                      )))
-                      .await;
-                 }
+                            let _ = tx
+                                .send(Ok(axum::body::Bytes::from(
+                                    thinking_only_error_event().into_bytes(),
+                                )))
+                                .await;
+                        } else if pending_done {
+                            let _ = tx
+                                .send(Ok(axum::body::Bytes::from(
+                                    "data: [DONE]\n\n".to_string().into_bytes(),
+                                )))
+                                .await;
+                        }
                     };
                     if let Some(id) = conn_id {
                         logger::set_conn_id(&id, inner).await;
@@ -3368,8 +3424,11 @@ pub async fn handle_chat_completions(
                     if let Ok(mut v) = serde_json::from_slice::<Value>(&body_bytes) {
                         if let Some(choices) = v.get_mut("choices").and_then(|c| c.as_array_mut()) {
                             for choice in choices.iter_mut() {
-                                if let Some(msg) = choice.get_mut("message").and_then(|m| m.as_object_mut()) {
-                                    let content_empty = msg.get("content")
+                                if let Some(msg) =
+                                    choice.get_mut("message").and_then(|m| m.as_object_mut())
+                                {
+                                    let content_empty = msg
+                                        .get("content")
                                         .and_then(|c| c.as_str())
                                         .map(|s| s.is_empty())
                                         .unwrap_or(true);
@@ -3445,10 +3504,7 @@ pub async fn handle_chat_completions(
 /// instead of the raw upstream. The request and response are forwarded
 /// verbatim — only the `model` alias is resolved to its backend id, matching
 /// `handle_chat_completions`.
-pub async fn handle_embeddings(
-    State(state): State<AppState>,
-    body: axum::body::Bytes,
-) -> Response {
+pub async fn handle_embeddings(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
     let mut request_json: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -3467,8 +3523,8 @@ pub async fn handle_embeddings(
     let backend_model = state.cfg.resolve_model(&model_alias);
     request_json["model"] = json!(backend_model);
 
-        let upstream = state.cfg.upstream_for(&backend_model);
-        let base_url = upstream.base_url;
+    let upstream = state.cfg.upstream_for(&backend_model);
+    let base_url = upstream.base_url;
     let url = format!("{}/embeddings", base_url);
 
     logger::info(
@@ -3476,18 +3532,16 @@ pub async fn handle_embeddings(
         &format!("Passthrough POST {} model={}", url, backend_model),
     );
 
-    let (resp, _embed_attempts) = send_upstream_retry(
-        state.cfg.request_retry,
-        || {
-            let req = state
-                .http_client
-                .post(&url);
-                let req = if let Some(k) = upstream.api_key.clone() { req.header("Authorization", format!("Bearer {}", k)) } else { req };
-                req
-
-                .json(&request_json)
-        },
-    ).await;
+    let (resp, _embed_attempts) = send_upstream_retry(state.cfg.request_retry, || {
+        let req = state.http_client.post(&url);
+        let req = if let Some(k) = upstream.api_key.clone() {
+            req.header("Authorization", format!("Bearer {}", k))
+        } else {
+            req
+        };
+        req.json(&request_json)
+    })
+    .await;
 
     match resp {
         Ok(r) => {
@@ -3599,10 +3653,7 @@ async fn retry_non_streaming(
     } else {
         req
     };
-    let resp = req
-        .json(&body)
-        .send()
-        .await;
+    let resp = req.json(&body).send().await;
     let resp = match resp {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
@@ -3625,7 +3676,10 @@ async fn retry_non_streaming(
         Err(e) => {
             logger::warn(
                 "messages",
-                &format!("Non-streaming tool-call re-run returned unparseable JSON: {}", e),
+                &format!(
+                    "Non-streaming tool-call re-run returned unparseable JSON: {}",
+                    e
+                ),
             );
             return None;
         }
@@ -3657,7 +3711,11 @@ fn ollama_api_root(base_url: &str) -> String {
 /// Ollama's OpenAI `/v1/chat/completions` ignores `enable_thinking`. Image
 /// description uses native `/api/chat` with `think: false` so the paragraph
 /// lands in `message.content` instead of a thinking trace.
-fn ollama_vision_chat_body(model: &str, images: &[translate_anthropic::ExtractedImage], prompt: &str) -> Value {
+fn ollama_vision_chat_body(
+    model: &str,
+    images: &[translate_anthropic::ExtractedImage],
+    prompt: &str,
+) -> Value {
     let raw_images: Vec<&str> = images.iter().map(|img| img.data.as_str()).collect();
     json!({
         "model": model,
@@ -3768,10 +3826,7 @@ async fn describe_images_for_text_model(
 /// Native Anthropic Messages API endpoint. Translates Anthropic format to
 /// OpenAI Chat Completions internally, then translates the response back.
 /// This bypasses CCR (Claude Code Router) entirely, fixing broken streaming.
-pub async fn handle_messages(
-    State(state): State<AppState>,
-    body: axum::body::Bytes,
-) -> Response {
+pub async fn handle_messages(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
     // OTel: one trace per request lifecycle (see otel.rs / tracing.md).
     let cx = otel::server_span("POST /v1/messages", otel::root_span_attrs("chat"));
     let mut request_json: Value = match serde_json::from_slice(&body) {
@@ -3792,10 +3847,13 @@ pub async fn handle_messages(
     let backend_model = state.cfg.resolve_model(&model);
 
     // gen_ai conventions: requested alias vs the backend it resolves to.
-    otel::add_attrs(&cx, vec![
-        otel::kv("gen_ai.request.model", &model),
-        otel::kv("gen_ai.response.model", &backend_model),
-    ]);
+    otel::add_attrs(
+        &cx,
+        vec![
+            otel::kv("gen_ai.request.model", &model),
+            otel::kv("gen_ai.response.model", &backend_model),
+        ],
+    );
     otel::add_attrs(&cx, otel::sampling_attrs(&request_json));
 
     // Per-model concurrency throttle — hold spot for the whole upstream call.
@@ -3843,7 +3901,15 @@ pub async fn handle_messages(
                 "request has images but the model is text-only and vision-model is unset; images will be stripped",
             );
             // Fall through. Translation drops the image blocks.
-            return continue_messages(state, request_json, backend_model, is_stream, vision_capable, cx).await;
+            return continue_messages(
+                state,
+                request_json,
+                backend_model,
+                is_stream,
+                vision_capable,
+                cx,
+            )
+            .await;
         };
         logger::info(
             "messages",
@@ -3888,10 +3954,7 @@ pub async fn handle_messages(
                     }
                     Err(e) => {
                         logger::error("messages", &format!("vision-model failed: {e}"));
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            format!("vision-model failed: {e}"),
-                        )
+                        return (StatusCode::BAD_GATEWAY, format!("vision-model failed: {e}"))
                             .into_response();
                     }
                 }
@@ -3909,7 +3972,15 @@ pub async fn handle_messages(
         translate_anthropic::replace_anthropic_images(&mut request_json, &captions);
     }
 
-    continue_messages(state, request_json, backend_model, is_stream, vision_capable, cx).await
+    continue_messages(
+        state,
+        request_json,
+        backend_model,
+        is_stream,
+        vision_capable,
+        cx,
+    )
+    .await
 }
 
 async fn continue_messages(
@@ -3950,7 +4021,6 @@ async fn continue_messages(
         .and_then(|v| v.as_str())
         .map(|s| s == "disabled")
         .unwrap_or(false);
-
 
     // A summarization turn must yield prose, not a tool call. Claude Code's
     // compact prompt says "Do NOT call any tools" but still ships the tool
@@ -4010,8 +4080,8 @@ async fn continue_messages(
     }
     apply_configured_logit_bias(&mut cc_request, &state.cfg, &backend_model);
 
-        let upstream = state.cfg.upstream_for(&backend_model);
-        let base_url = upstream.base_url;
+    let upstream = state.cfg.upstream_for(&backend_model);
+    let base_url = upstream.base_url;
     let url = format!("{}/chat/completions", base_url);
 
     logger::info(
@@ -4077,7 +4147,9 @@ async fn continue_messages(
             .and_then(|m| m.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
-        let msgs_bytes = serde_json::to_string(&cc_request["messages"]).unwrap_or_default().len();
+        let msgs_bytes = serde_json::to_string(&cc_request["messages"])
+            .unwrap_or_default()
+            .len();
         let tools_count = cc_request
             .get("tools")
             .and_then(|t| t.as_array())
@@ -4111,40 +4183,55 @@ async fn continue_messages(
     } else {
         logger::debug(
             "messages",
-            &format!("cc_request keys: {} | stream_options: {}",
-                cc_request.as_object().map(|o| o.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default(),
-                cc_request.get("stream_options").map(|v| v.to_string()).unwrap_or("MISSING".to_string())),
+            &format!(
+                "cc_request keys: {} | stream_options: {}",
+                cc_request
+                    .as_object()
+                    .map(|o| o.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(","))
+                    .unwrap_or_default(),
+                cc_request
+                    .get("stream_options")
+                    .map(|v| v.to_string())
+                    .unwrap_or("MISSING".to_string())
+            ),
         );
     }
 
     // Hard cap: same guard as the Responses route. Claude Code / CCR drive
     // this route, and the body built here is Anthropic-shaped, which is what
     // those clients parse.
-    if let Some(resp) = context_overflow_for_request(&state, &backend_model, &cc_request, "messages") {
+    if let Some(resp) =
+        context_overflow_for_request(&state, &backend_model, &cc_request, "messages")
+    {
         otel::mark_error(&cx, "context overflow (400)");
         return resp;
     }
 
-    let up_cx = otel::client_span(&cx, &format!("chat {}", backend_model), vec![otel::kv("gen_ai.request.model", &backend_model)]);
-    let (resp, msg_attempts) = send_upstream_retry(
-        state.cfg.request_retry,
-        || {
-            let req = state
-                .http_client
-                .post(&url)
-
-                .header("Accept", "text/event-stream");
-                let req = if let Some(k) = upstream.api_key.clone() { req.header("Authorization", format!("Bearer {}", k)) } else { req };
-                req
-                .json(&cc_request)
-        },
-    ).await;
+    let up_cx = otel::client_span(
+        &cx,
+        &format!("chat {}", backend_model),
+        vec![otel::kv("gen_ai.request.model", &backend_model)],
+    );
+    let (resp, msg_attempts) = send_upstream_retry(state.cfg.request_retry, || {
+        let req = state
+            .http_client
+            .post(&url)
+            .header("Accept", "text/event-stream");
+        let req = if let Some(k) = upstream.api_key.clone() {
+            req.header("Authorization", format!("Bearer {}", k))
+        } else {
+            req
+        };
+        req.json(&cc_request)
+    })
+    .await;
     // OTel: mark the upstream child span red on transport failure or a
     // non-2xx upstream status — the first red span names the broken layer.
     match &resp {
         Err(e) => otel::mark_error(&up_cx, &format!("upstream transport error: {}", e)),
-        Ok(r) if !r.status().is_success() =>
-            otel::mark_error(&up_cx, &format!("upstream returned {}", r.status())),
+        Ok(r) if !r.status().is_success() => {
+            otel::mark_error(&up_cx, &format!("upstream returned {}", r.status()))
+        }
         Ok(_) => {}
     }
     // OTel: how many tries the retry loop used — attempt count on the span.
@@ -4166,10 +4253,7 @@ async fn continue_messages(
                 let body_text = r.bytes().await.unwrap_or_default();
                 let body_str = String::from_utf8_lossy(&body_text);
                 let summary = logger::extract_error_summary(&body_str, 500);
-                logger::error(
-                    "messages",
-                    &format!("Upstream {}: {}", status, summary),
-                );
+                logger::error("messages", &format!("Upstream {}: {}", status, summary));
                 if status.as_u16() == 429 || status.as_u16() >= 500 {
                     logger::error_request(
                         "messages",
@@ -4204,8 +4288,8 @@ async fn continue_messages(
                         }
                         None => {
                             let code = status.as_u16();
-                            let mapped = StatusCode::from_u16(code)
-                                .unwrap_or(StatusCode::BAD_GATEWAY);
+                            let mapped =
+                                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
                             let ty = if code == 429 {
                                 "rate_limit_error"
                             } else {
@@ -4232,7 +4316,9 @@ async fn continue_messages(
                 return Response::builder()
                     .status(http_status)
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&err_payload).unwrap_or_default()))
+                    .body(Body::from(
+                        serde_json::to_vec(&err_payload).unwrap_or_default(),
+                    ))
                     .unwrap();
             }
 
@@ -4249,210 +4335,211 @@ async fn continue_messages(
                 let retry_client = state.http_client.clone();
                 let retry_url = url.clone();
                 let retry_api_key = upstream.api_key.clone();
-                            let retry_request = cc_request.clone();
+                let retry_request = cc_request.clone();
 
                 let model_for_translator = backend_model.clone();
                 let conn_id = logger::current_conn_id();
                 tokio::spawn(async move {
                     let inner = async {
-                    let mut translator =
-                        translate_anthropic::AnthropicStreamTranslator::new(&model_for_translator);
-                    let mut stream = stream;
-                    let mut buffer = String::new();
-                    let mut read_pos: usize = 0;
-                    let mut sse_keepalive = tokio::time::interval(Duration::from_secs(15));
-                    sse_keepalive.tick().await;
-                    // In-stream upstream errors arrive with HTTP 200, so the
-                    // status check above cannot catch them. Track the first one
-                    // and surface it instead of a synthesized empty message.
-                    let mut upstream_error: Option<(u16, String)> = None;
+                        let mut translator = translate_anthropic::AnthropicStreamTranslator::new(
+                            &model_for_translator,
+                        );
+                        let mut stream = stream;
+                        let mut buffer = String::new();
+                        let mut read_pos: usize = 0;
+                        let mut sse_keepalive = tokio::time::interval(Duration::from_secs(15));
+                        sse_keepalive.tick().await;
+                        // In-stream upstream errors arrive with HTTP 200, so the
+                        // status check above cannot catch them. Track the first one
+                        // and surface it instead of a synthesized empty message.
+                        let mut upstream_error: Option<(u16, String)> = None;
 
-                    loop {
-                        tokio::select! {
-                            chunk_result = stream.next() => {
-                                match chunk_result {
-                                    Some(Ok(chunk)) => {
-                                        buffer.push_str(&String::from_utf8_lossy(&chunk));
-                                        while let Some(rel_pos) = buffer[read_pos..].find('\n') {
-                                            let pos = read_pos + rel_pos;
-                                            let line = &buffer[read_pos..pos];
-                                            read_pos = pos + 1;
-                                            // Once an error is seen, stop
-                                            // translating. The backend still
-                                            // sends `data: [DONE]` afterwards,
-                                            // which would drive finish() and
-                                            // synthesize the very empty
-                                            // assistant message we are avoiding.
-                                            if upstream_error.is_some() {
-                                                continue;
-                                            }
-                                            // Check for an in-stream error before handing
-                                            // the line to the translator. The backend
-                                            // returns HTTP 200 with an SSE error event
-                                            // when prompt_tokens + max_tokens exceeds the
-                                            // model's context length; the line has no
-                                            // `choices`, so the translator would skip it
-                                            // and finish() would synthesize an empty
-                                            // assistant message, hiding the failure.
-                                            if let Some(stripped) = line.trim().strip_prefix("data: ") {
-                                                if stripped != "[DONE]" {
-                                                    if let Ok(parsed) = serde_json::from_str::<Value>(stripped) {
-                                                        if let Some((code, msg)) = translate_response::extract_upstream_error(&parsed) {
-                                                            logger::error(
-                                                                "messages",
-                                                                &format!(
-                                                                    "Upstream in-stream error (code={}) — sending SSE error event instead of an empty message: {}",
-                                                                    code, &msg[..msg.len().min(300)]
-                                                                ),
-                                                            );
-                                                            upstream_error = Some((code, msg));
-                                                            // Don't translate the error object.
-                                                            continue;
+                        loop {
+                            tokio::select! {
+                                chunk_result = stream.next() => {
+                                    match chunk_result {
+                                        Some(Ok(chunk)) => {
+                                            buffer.push_str(&String::from_utf8_lossy(&chunk));
+                                            while let Some(rel_pos) = buffer[read_pos..].find('\n') {
+                                                let pos = read_pos + rel_pos;
+                                                let line = &buffer[read_pos..pos];
+                                                read_pos = pos + 1;
+                                                // Once an error is seen, stop
+                                                // translating. The backend still
+                                                // sends `data: [DONE]` afterwards,
+                                                // which would drive finish() and
+                                                // synthesize the very empty
+                                                // assistant message we are avoiding.
+                                                if upstream_error.is_some() {
+                                                    continue;
+                                                }
+                                                // Check for an in-stream error before handing
+                                                // the line to the translator. The backend
+                                                // returns HTTP 200 with an SSE error event
+                                                // when prompt_tokens + max_tokens exceeds the
+                                                // model's context length; the line has no
+                                                // `choices`, so the translator would skip it
+                                                // and finish() would synthesize an empty
+                                                // assistant message, hiding the failure.
+                                                if let Some(stripped) = line.trim().strip_prefix("data: ") {
+                                                    if stripped != "[DONE]" {
+                                                        if let Ok(parsed) = serde_json::from_str::<Value>(stripped) {
+                                                            if let Some((code, msg)) = translate_response::extract_upstream_error(&parsed) {
+                                                                logger::error(
+                                                                    "messages",
+                                                                    &format!(
+                                                                        "Upstream in-stream error (code={}) — sending SSE error event instead of an empty message: {}",
+                                                                        code, &msg[..msg.len().min(300)]
+                                                                    ),
+                                                                );
+                                                                upstream_error = Some((code, msg));
+                                                                // Don't translate the error object.
+                                                                continue;
+                                                            }
                                                         }
                                                     }
                                                 }
-                                            }
-                                            // Defer `[DONE]` to the post-loop
-                                            // path. translate_line() turns it
-                                            // straight into finish(), which
-                                            // emits message_delta/message_stop —
-                                            // that must happen AFTER the
-                                            // dropped-tool-call recovery below,
-                                            // or the recovered tool_use blocks
-                                            // land after the message has already
-                                            // been closed.
-                                            if line.trim() == "data: [DONE]" {
-                                                continue;
-                                            }
-                                            let events = translator.translate_line(line);
-                                            for event in events {
-                                                if tx.send(Ok(axum::body::Bytes::from(event))).await.is_err() {
-                                                    return;
+                                                // Defer `[DONE]` to the post-loop
+                                                // path. translate_line() turns it
+                                                // straight into finish(), which
+                                                // emits message_delta/message_stop —
+                                                // that must happen AFTER the
+                                                // dropped-tool-call recovery below,
+                                                // or the recovered tool_use blocks
+                                                // land after the message has already
+                                                // been closed.
+                                                if line.trim() == "data: [DONE]" {
+                                                    continue;
+                                                }
+                                                let events = translator.translate_line(line);
+                                                for event in events {
+                                                    if tx.send(Ok(axum::body::Bytes::from(event))).await.is_err() {
+                                                        return;
+                                                    }
                                                 }
                                             }
+                                            if read_pos > 0 {
+                                                buffer.drain(..read_pos);
+                                                read_pos = 0;
+                                            }
                                         }
-                                        if read_pos > 0 {
-                                            buffer.drain(..read_pos);
-                                            read_pos = 0;
+                                        Some(Err(e)) => {
+                                            logger::error("messages", &format!("Stream error: {}", e));
+                                            break;
                                         }
+                                        None => break,
                                     }
-                                    Some(Err(e)) => {
-                                        logger::error("messages", &format!("Stream error: {}", e));
-                                        break;
+                                }
+                                _ = sse_keepalive.tick() => {
+                                    if tx.send(Ok(KEEPALIVE_BYTES.clone())).await.is_err() {
+                                        return;
                                     }
-                                    None => break,
                                 }
                             }
-                            _ = sse_keepalive.tick() => {
-                                if tx.send(Ok(KEEPALIVE_BYTES.clone())).await.is_err() {
-                                    return;
+                        }
+                        if read_pos < buffer.len() {
+                            let remaining = &buffer[read_pos..];
+                            // Same `[DONE]` deferral as the main loop: finish() must
+                            // run after the dropped-tool-call recovery, not here.
+                            if !remaining.trim().is_empty()
+                                && remaining.trim() != "data: [DONE]"
+                                && upstream_error.is_none()
+                            {
+                                let events = translator.translate_line(remaining);
+                                for event in events {
+                                    let _ = tx.send(Ok(axum::body::Bytes::from(event))).await;
                                 }
                             }
                         }
-                    }
-                    if read_pos < buffer.len() {
-                        let remaining = &buffer[read_pos..];
-                        // Same `[DONE]` deferral as the main loop: finish() must
-                        // run after the dropped-tool-call recovery, not here.
-                        if !remaining.trim().is_empty()
-                            && remaining.trim() != "data: [DONE]"
-                            && upstream_error.is_none()
-                        {
-                            let events = translator.translate_line(remaining);
-                            for event in events {
-                                let _ = tx.send(Ok(axum::body::Bytes::from(event))).await;
-                            }
-                        }
-                    }
-                    if let Some((code, msg)) = upstream_error {
-                        // Close any block left open by partial output, then
-                        // report the failure. Deliberately skips finish() so no
-                        // empty assistant message is synthesized.
-                        for event in translator.abort_for_error() {
-                            let _ = tx.send(Ok(axum::body::Bytes::from(event))).await;
-                        }
-                        let err_type = if code == 429 {
-                            "rate_limit_error"
-                        } else {
-                            "api_error"
-                        };
-                        let err_payload = json!({
-                            "type": "error",
-                            "error": {
-                                "type": err_type,
-                                "message": format!("Upstream error ({}): {}", code, msg)
-                            }
-                        });
-                       let sse = format!("event: error\ndata: {}\n\n", err_payload);
-                       let _ = tx.send(Ok(axum::body::Bytes::from(sse))).await;
-                   } else {
-                        // If the upstream stream ended without a finish_reason
-                        // (silent stall, connection drop), the translator's
-                        // stop_reason is empty. finish() would default to
-                        // "end_turn", making Claude Code think the model chose
-                        // to stop — causing premature end_turn on short
-                        // responses. Emit an error event instead so the client
-                        // can retry.
-                        if !translator.has_finish_reason() {
-                            logger::error("messages", "Upstream stream ended without finish_reason — sending error instead of end_turn");
+                        if let Some((code, msg)) = upstream_error {
+                            // Close any block left open by partial output, then
+                            // report the failure. Deliberately skips finish() so no
+                            // empty assistant message is synthesized.
                             for event in translator.abort_for_error() {
                                 let _ = tx.send(Ok(axum::body::Bytes::from(event))).await;
                             }
+                            let err_type = if code == 429 {
+                                "rate_limit_error"
+                            } else {
+                                "api_error"
+                            };
                             let err_payload = json!({
                                 "type": "error",
                                 "error": {
-                                    "type": "api_error",
-                                    "message": "Upstream stream ended without completion signal — response may be truncated"
+                                    "type": err_type,
+                                    "message": format!("Upstream error ({}): {}", code, msg)
                                 }
                             });
                             let sse = format!("event: error\ndata: {}\n\n", err_payload);
                             let _ = tx.send(Ok(axum::body::Bytes::from(sse))).await;
                         } else {
-                           // GLM-5.2-FP8 drops streamed tool calls whose
-                           // arguments object is empty (verified against the
-                           // backend with no proxy in the path): the turn comes
-                           // back as finish_reason "stop" with no tool_calls and
-                           // at most a short preamble, so the client renders a
-                           // turn that announced an action and did nothing. The
-                           // same request non-streaming returns the tool call
-                           // every time, so re-run it once and splice the tool
-                           // call in. Gated to requests that actually offer a
-                           // zero-parameter tool, and to turns whose streamed
-                           // text is short, so a real final answer never pays
-                           // for the extra call.
-                           if retry_noargs_tool_call
-                               && translator.should_retry_non_streaming(NOARGS_RETRY_MAX_TEXT)
-                           {
-                               if let Some(message) = retry_non_streaming(
-                                   &retry_client,
-                                   &retry_url,
-                                       &retry_request,
-                                   retry_api_key.as_deref(),
-                               )
-                               .await
-                               {
-                                   let events =
-                                       translator.inject_tool_calls_from_message(&message);
-                                   if !events.is_empty() {
-                                       logger::info(
+                            // If the upstream stream ended without a finish_reason
+                            // (silent stall, connection drop), the translator's
+                            // stop_reason is empty. finish() would default to
+                            // "end_turn", making Claude Code think the model chose
+                            // to stop — causing premature end_turn on short
+                            // responses. Emit an error event instead so the client
+                            // can retry.
+                            if !translator.has_finish_reason() {
+                                logger::error("messages", "Upstream stream ended without finish_reason — sending error instead of end_turn");
+                                for event in translator.abort_for_error() {
+                                    let _ = tx.send(Ok(axum::body::Bytes::from(event))).await;
+                                }
+                                let err_payload = json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "api_error",
+                                        "message": "Upstream stream ended without completion signal — response may be truncated"
+                                    }
+                                });
+                                let sse = format!("event: error\ndata: {}\n\n", err_payload);
+                                let _ = tx.send(Ok(axum::body::Bytes::from(sse))).await;
+                            } else {
+                                // GLM-5.2-FP8 drops streamed tool calls whose
+                                // arguments object is empty (verified against the
+                                // backend with no proxy in the path): the turn comes
+                                // back as finish_reason "stop" with no tool_calls and
+                                // at most a short preamble, so the client renders a
+                                // turn that announced an action and did nothing. The
+                                // same request non-streaming returns the tool call
+                                // every time, so re-run it once and splice the tool
+                                // call in. Gated to requests that actually offer a
+                                // zero-parameter tool, and to turns whose streamed
+                                // text is short, so a real final answer never pays
+                                // for the extra call.
+                                if retry_noargs_tool_call
+                                    && translator.should_retry_non_streaming(NOARGS_RETRY_MAX_TEXT)
+                                {
+                                    if let Some(message) = retry_non_streaming(
+                                        &retry_client,
+                                        &retry_url,
+                                        &retry_request,
+                                        retry_api_key.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        let events =
+                                            translator.inject_tool_calls_from_message(&message);
+                                        if !events.is_empty() {
+                                            logger::info(
                                            "messages",
                                            "Recovered a dropped tool call via a non-streaming re-run",
                                        );
-                                       for event in events {
-                                           let _ = tx
-                                               .send(Ok(axum::body::Bytes::from(event)))
-                                               .await;
-                                       }
-                                   }
-                               }
-                           }
-                           let finish_events = translator.translate_line("data: [DONE]");
-                           for event in finish_events {
-                               let _ = tx.send(Ok(axum::body::Bytes::from(event))).await;
-                           }
-                       }
-                   }
-                   };
+                                            for event in events {
+                                                let _ = tx
+                                                    .send(Ok(axum::body::Bytes::from(event)))
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
+                                let finish_events = translator.translate_line("data: [DONE]");
+                                for event in finish_events {
+                                    let _ = tx.send(Ok(axum::body::Bytes::from(event))).await;
+                                }
+                            }
+                        }
+                    };
                     if let Some(id) = conn_id {
                         logger::set_conn_id(&id, inner).await;
                     } else {
@@ -4474,7 +4561,8 @@ async fn continue_messages(
                 // Same trap as the streaming branch: the backend can return
                 // HTTP 200 with an error object instead of `choices`. Translating
                 // it would yield an empty assistant message, so report the error.
-                if let Some((code, msg)) = translate_response::extract_upstream_error(&cc_response) {
+                if let Some((code, msg)) = translate_response::extract_upstream_error(&cc_response)
+                {
                     logger::error(
                         "messages",
                         &format!(
@@ -4502,15 +4590,21 @@ async fn continue_messages(
                     return Response::builder()
                         .status(http_status)
                         .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&err_payload).unwrap_or_default()))
+                        .body(Body::from(
+                            serde_json::to_vec(&err_payload).unwrap_or_default(),
+                        ))
                         .unwrap();
                 }
-                let anthropic_response =
-                    translate_anthropic::chat_completions_to_anthropic(&backend_model, &cc_response);
+                let anthropic_response = translate_anthropic::chat_completions_to_anthropic(
+                    &backend_model,
+                    &cc_response,
+                );
                 Response::builder()
                     .status(status)
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&anthropic_response).unwrap_or_default()))
+                    .body(Body::from(
+                        serde_json::to_vec(&anthropic_response).unwrap_or_default(),
+                    ))
                     .unwrap()
             }
         }
@@ -4561,8 +4655,8 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
     cc_payload = translate_request::inject_thinking(cc_payload, &backend_model);
     apply_configured_logit_bias(&mut cc_payload, &state.cfg, &backend_model);
 
-        let upstream = state.cfg.upstream_for(&backend_model);
-        let base_url = upstream.base_url;
+    let upstream = state.cfg.upstream_for(&backend_model);
+    let base_url = upstream.base_url;
     let url = format!("{}/chat/completions", base_url);
 
     // Context size warning: estimate tokens and log if exceeds model's context window.
@@ -4600,24 +4694,29 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
         ),
     );
 
-    let (resp_result, upstream_attempts) = send_upstream_retry(
-        state.cfg.request_retry,
-        || {
-            let req = state
-                .http_client
-                .post(&url)
-
-                .header("Accept", "text/event-stream");
-                let req = if let Some(k) = upstream.api_key.clone() { req.header("Authorization", format!("Bearer {}", k)) } else { req };
-                req
-                .json(&cc_payload)
-        },
-    ).await;
-        let resp = match resp_result
-    {
+    let (resp_result, upstream_attempts) = send_upstream_retry(state.cfg.request_retry, || {
+        let req = state
+            .http_client
+            .post(&url)
+            .header("Accept", "text/event-stream");
+        let req = if let Some(k) = upstream.api_key.clone() {
+            req.header("Authorization", format!("Bearer {}", k))
+        } else {
+            req
+        };
+        req.json(&cc_payload)
+    })
+    .await;
+    let resp = match resp_result {
         Ok(r) => r,
         Err(e) => {
-            logger::error("compact", &format!("Upstream error after {} attempt(s): {}", upstream_attempts, e));
+            logger::error(
+                "compact",
+                &format!(
+                    "Upstream error after {} attempt(s): {}",
+                    upstream_attempts, e
+                ),
+            );
             return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
         }
     };
@@ -4873,8 +4972,8 @@ Keep the summary under 500 words. Do not include code blocks — describe change
     });
 
     // ── Send to backend ───────────────────────────────────────────────────
-        let upstream = state.cfg.upstream_for(&summary_model);
-        let base_url = upstream.base_url;
+    let upstream = state.cfg.upstream_for(&summary_model);
+    let base_url = upstream.base_url;
     let url = format!("{}/chat/completions", base_url);
 
     logger::info(
@@ -4882,24 +4981,29 @@ Keep the summary under 500 words. Do not include code blocks — describe change
         &format!("POST {} model={}", url, summary_model),
     );
 
-    let (resp_result, upstream_attempts) = send_upstream_retry(
-        state.cfg.request_retry,
-        || {
-            let req = state
-                .http_client
-                .post(&url)
-
-                .header("Accept", "text/event-stream");
-                let req = if let Some(k) = upstream.api_key.clone() { req.header("Authorization", format!("Bearer {}", k)) } else { req };
-                req
-                .json(&cc_payload)
-        },
-    ).await;
-        let resp = match resp_result
-    {
+    let (resp_result, upstream_attempts) = send_upstream_retry(state.cfg.request_retry, || {
+        let req = state
+            .http_client
+            .post(&url)
+            .header("Accept", "text/event-stream");
+        let req = if let Some(k) = upstream.api_key.clone() {
+            req.header("Authorization", format!("Bearer {}", k))
+        } else {
+            req
+        };
+        req.json(&cc_payload)
+    })
+    .await;
+    let resp = match resp_result {
         Ok(r) => r,
         Err(e) => {
-            logger::error("summarize", &format!("Upstream error after {} attempt(s): {}", upstream_attempts, e));
+            logger::error(
+                "summarize",
+                &format!(
+                    "Upstream error after {} attempt(s): {}",
+                    upstream_attempts, e
+                ),
+            );
             return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
         }
     };
@@ -5031,27 +5135,22 @@ Keep the summary under 500 words. Do not include code blocks — describe change
 /// 3. Fall back to the first model in config.
 async fn select_summary_model(state: &AppState) -> String {
     // ── Strategy 1: Query backend for 1M models ───────────────────────────
-        // `provider()` is Some for a running service — main() exits when it is
-        // None — but with no provider there is no backend to probe, so fall
-        // through to the catalog/first-model fallbacks instead of unwrapping.
-        let base_url = match state.cfg.provider() {
-            Some(p) => p.base_url.clone(),
-            None => {
-                logger::info(
-                    "summarize",
-                    "No provider configured — skipping the backend 1M-model probe",
-                );
-                return select_summary_model_from_catalog(state);
-            },
-        };
+    // `provider()` is Some for a running service — main() exits when it is
+    // None — but with no provider there is no backend to probe, so fall
+    // through to the catalog/first-model fallbacks instead of unwrapping.
+    let base_url = match state.cfg.provider() {
+        Some(p) => p.base_url.clone(),
+        None => {
+            logger::info(
+                "summarize",
+                "No provider configured — skipping the backend 1M-model probe",
+            );
+            return select_summary_model_from_catalog(state);
+        }
+    };
     let models_url = format!("{}/models", base_url);
 
-    let resp = state
-        .http_client
-        .get(&models_url)
-
-        .send()
-        .await;
+    let resp = state.http_client.get(&models_url).send().await;
 
     if let Ok(resp) = resp {
         if resp.status().is_success() {
@@ -5174,7 +5273,10 @@ mod tests {
             held.insert("child".to_string(), 2);
             panic!("simulated panic while holding the lock");
         });
-        assert!(child.join().is_err(), "the child panicked and poisoned the lock");
+        assert!(
+            child.join().is_err(),
+            "the child panicked and poisoned the lock"
+        );
 
         // Every later lock() now returns Err(PoisonError) — permanently. The
         // helper must recover the payload each time, not just the first time.
@@ -5203,7 +5305,8 @@ mod tests {
 
     #[test]
     fn inspect_delta_content_only() {
-        let flags = inspect_chat_delta("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}").unwrap();
+        let flags = inspect_chat_delta("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}")
+            .unwrap();
         assert!(flags.has_content);
         assert!(!flags.has_reasoning);
         assert!(!flags.has_tool_calls);
@@ -5211,7 +5314,9 @@ mod tests {
 
     #[test]
     fn inspect_delta_reasoning_only() {
-        let flags = inspect_chat_delta("data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking...\"}}]}").unwrap();
+        let flags =
+            inspect_chat_delta("data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking...\"}}]}")
+                .unwrap();
         assert!(!flags.has_content);
         assert!(flags.has_reasoning);
         assert!(!flags.has_tool_calls);
@@ -5219,7 +5324,10 @@ mod tests {
 
     #[test]
     fn inspect_delta_reasoning_and_content() {
-        let flags = inspect_chat_delta("data: {\"choices\":[{\"delta\":{\"reasoning\":\"think\",\"content\":\"answer\"}}]}").unwrap();
+        let flags = inspect_chat_delta(
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"think\",\"content\":\"answer\"}}]}",
+        )
+        .unwrap();
         assert!(flags.has_content);
         assert!(flags.has_reasoning);
         assert!(!flags.has_tool_calls);
@@ -5227,7 +5335,10 @@ mod tests {
 
     #[test]
     fn inspect_delta_tool_calls() {
-        let flags = inspect_chat_delta("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"x\"}]}}]}").unwrap();
+        let flags = inspect_chat_delta(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"x\"}]}}]}",
+        )
+        .unwrap();
         assert!(!flags.has_content);
         assert!(!flags.has_reasoning);
         assert!(flags.has_tool_calls);
@@ -5235,7 +5346,8 @@ mod tests {
 
     #[test]
     fn inspect_delta_whitespace_content_is_not_real() {
-        let flags = inspect_chat_delta("data: {\"choices\":[{\"delta\":{\"content\":\"  \"}}]}").unwrap();
+        let flags =
+            inspect_chat_delta("data: {\"choices\":[{\"delta\":{\"content\":\"  \"}}]}").unwrap();
         assert!(!flags.has_content);
     }
 
@@ -5248,7 +5360,8 @@ mod tests {
 
     #[test]
     fn inspect_delta_usage_chunk_no_flags() {
-        let flags = inspect_chat_delta("data: {\"choices\":[],\"usage\":{\"total_tokens\":5}}").unwrap();
+        let flags =
+            inspect_chat_delta("data: {\"choices\":[],\"usage\":{\"total_tokens\":5}}").unwrap();
         assert!(!flags.has_content);
         assert!(!flags.has_reasoning);
         assert!(!flags.has_tool_calls);
@@ -5272,17 +5385,15 @@ mod tests {
 
     #[test]
     fn rewrite_reasoning_keeps_real_content() {
-        let line = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"think\",\"content\":\"answer\"}}]}";
+        let line =
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"think\",\"content\":\"answer\"}}]}";
         let out = rewrite_reasoning_to_content(line);
         assert!(out.contains("\"content\":\"answerthink\""));
     }
 
     #[test]
     fn rewrite_reasoning_passthrough_done() {
-        assert_eq!(
-            rewrite_reasoning_to_content("data: [DONE]"),
-            "data: [DONE]"
-        );
+        assert_eq!(rewrite_reasoning_to_content("data: [DONE]"), "data: [DONE]");
     }
 
     // --- resolve_conn_id: per-connection UUID ---
@@ -5307,7 +5418,11 @@ mod tests {
         let mut cache = std::collections::HashMap::new();
         let id = resolve_conn_id(&mut cache, "10.0.0.1:8080");
         assert_eq!(id.len(), 8);
-        assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "id not hex: {}", id);
+        assert!(
+            id.chars().all(|c| c.is_ascii_hexdigit()),
+            "id not hex: {}",
+            id
+        );
     }
 
     #[test]
@@ -5328,7 +5443,11 @@ mod tests {
             resolve_conn_id(&mut cache, &format!("10.0.0.{}:{}", i % 250, 1000 + i));
         }
         // The cache must never exceed the cap.
-        assert!(cache.len() <= MAX_CONN_ID_CACHE, "cache grew to {}", cache.len());
+        assert!(
+            cache.len() <= MAX_CONN_ID_CACHE,
+            "cache grew to {}",
+            cache.len()
+        );
         // And it should sit right at the cap after eviction+insert.
         assert_eq!(cache.len(), MAX_CONN_ID_CACHE);
     }
@@ -5347,7 +5466,11 @@ mod tests {
         assert!(cache.len() <= MAX_CONN_ID_CACHE);
         // The most recently inserted key is always retrievable (it was just
         // added, so it must be present regardless of which entry was evicted).
-        let newest = format!("10.0.2.{}:{}", (MAX_CONN_ID_CACHE + 4) % 250, 3000 + MAX_CONN_ID_CACHE + 4);
+        let newest = format!(
+            "10.0.2.{}:{}",
+            (MAX_CONN_ID_CACHE + 4) % 250,
+            3000 + MAX_CONN_ID_CACHE + 4
+        );
         assert!(cache.contains_key(&newest));
     }
 
@@ -5535,7 +5658,8 @@ openai-compatibility:
         // The mac provider declares nothing, so the model map stands alone…
         assert_eq!(bias.get("248045"), Some(&-50.0));
         // …while the default provider's model inherits every provider token.
-        let cfg_yaml: config::Config = serde_yaml::from_str(r#"
+        let cfg_yaml: config::Config = serde_yaml::from_str(
+            r#"
 port: 8317
 auth-dir: "/tmp"
 openai-compatibility:
@@ -5550,7 +5674,9 @@ openai-compatibility:
         alias: m
         logit_bias:
           "2": -10
-"#).expect("test config");
+"#,
+        )
+        .expect("test config");
         let merged = cfg_yaml.effective_logit_bias("m").expect("merged bias");
         assert_eq!(merged.get("1"), Some(&-100.0));
         assert_eq!(merged.get("2"), Some(&-10.0));
@@ -5592,10 +5718,8 @@ openai-compatibility:
     /// Build a minimal AppState with an optional model catalog. Used only
     /// by tests. This branch (local/dev) has no token_mgr / max_context_cap.
     fn test_state(catalog: Option<Value>) -> AppState {
-        let cfg: config::Config = serde_yaml::from_str(
-            "port: 8317\nauth-dir: \"/tmp\"\n",
-        )
-        .expect("test config");
+        let cfg: config::Config =
+            serde_yaml::from_str("port: 8317\nauth-dir: \"/tmp\"\n").expect("test config");
         AppState {
             cfg: Arc::new(cfg),
             http_client: reqwest::Client::new(),
@@ -5618,10 +5742,7 @@ openai-compatibility:
         // 1,035,488 estimated tokens (the observed oversized request) >> 262144.
         let resp = context_overflow_response(&state, "deepseek-v4-flash", 1_035_488);
         assert!(resp.is_some(), "oversized request must be rejected");
-        assert_eq!(
-            resp.unwrap().status(),
-            axum::http::StatusCode::BAD_REQUEST
-        );
+        assert_eq!(resp.unwrap().status(), axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -5651,7 +5772,10 @@ openai-compatibility:
             "max_output_tokens": 200000,
         });
         let resp = context_overflow_for_request(&state, "coder-pack", &payload, "responses");
-        assert!(resp.is_some(), "prompt + budget over window must be rejected");
+        assert!(
+            resp.is_some(),
+            "prompt + budget over window must be rejected"
+        );
         assert_eq!(resp.unwrap().status(), axum::http::StatusCode::BAD_REQUEST);
     }
 

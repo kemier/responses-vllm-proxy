@@ -178,7 +178,10 @@ impl Config {
         // Expand the catalog path here so main.rs can open it directly — the
         // `shellexpand` helper is private to this module. `tilde` is a no-op
         // for absolute paths.
-        cfg.model_catalog = cfg.model_catalog.as_ref().map(|p| shellexpand::tilde(p).to_string());
+        cfg.model_catalog = cfg
+            .model_catalog
+            .as_ref()
+            .map(|p| shellexpand::tilde(p).to_string());
         if cfg.debug {
             cfg.log_level = "debug".to_string();
         }
@@ -189,7 +192,10 @@ impl Config {
         // is how a client picks a specific machine.
         for (idx, p) in cfg.openai_compatibility.iter().enumerate() {
             for m in &p.models {
-                let target = UpstreamTarget{ provider_idx: idx, backend_model: m.name.clone() };
+                let target = UpstreamTarget {
+                    provider_idx: idx,
+                    backend_model: m.name.clone(),
+                };
                 // First declaration wins for the PLAIN alias — two machines
                 // carrying the same alias must not shadow each other (see
                 // tests/config_test.rs::test_qualified_alias_picks_machine).
@@ -199,10 +205,8 @@ impl Config {
                 if !cfg.model_lookup.contains_key(&m.alias) {
                     cfg.model_lookup.insert(m.alias.clone(), target.clone());
                 }
-                cfg.model_lookup.insert(
-                    format!("{}/{}", p.name, m.alias),
-                    target.clone(),
-                );
+                cfg.model_lookup
+                    .insert(format!("{}/{}", p.name, m.alias), target.clone());
             }
         }
         // Resolve per-provider upstream keys from env so the tracked config
@@ -249,7 +253,10 @@ impl Config {
         }
         for (idx, p) in self.openai_compatibility.iter().enumerate() {
             if p.models.iter().any(|m| m.name == key) {
-                return Some(UpstreamTarget{ provider_idx: idx, backend_model: key.to_string() });
+                return Some(UpstreamTarget {
+                    provider_idx: idx,
+                    backend_model: key.to_string(),
+                });
             }
         }
         None
@@ -263,10 +270,14 @@ impl Config {
     /// default machine unchanged.
     pub fn upstream_for(&self, key: &str) -> Upstream {
         let target = self.upstream_target(key);
-        let provider = target.as_ref()
+        let provider = target
+            .as_ref()
             .and_then(|t| self.openai_compatibility.get(t.provider_idx))
             .or_else(|| self.provider());
-        let provider_idx = target.as_ref().map(|t| t.provider_idx).unwrap_or_else(|| self.default_provider_idx());
+        let provider_idx = target
+            .as_ref()
+            .map(|t| t.provider_idx)
+            .unwrap_or_else(|| self.default_provider_idx());
         let backend_model = match target {
             Some(t) => t.backend_model,
             None => {
@@ -312,7 +323,8 @@ impl Config {
     /// Declared input modalities for a model alias. Same matching rules as
     /// `model_tags`; absent means text-only.
     pub fn model_input_modalities(&self, alias: &str) -> Option<&[String]> {
-        self.model_entry(alias).and_then(|m| m.input_modalities.as_deref())
+        self.model_entry(alias)
+            .and_then(|m| m.input_modalities.as_deref())
     }
 
     /// The logit bias a request for `key` actually runs with: the serving

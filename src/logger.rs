@@ -98,7 +98,6 @@ impl LogLevel {
     }
 }
 
-
 struct LoggerState {
     log_dir: PathBuf,
     #[allow(dead_code)]

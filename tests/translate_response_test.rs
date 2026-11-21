@@ -1,5 +1,5 @@
-use vllm_proxy::translate_response::{chat_completion_to_response, ResponseTranslator};
 use serde_json::json;
+use vllm_proxy::translate_response::{chat_completion_to_response, ResponseTranslator};
 
 // ─── ResponseTranslator (streaming) tests ───────────────────────────────────
 
@@ -141,9 +141,8 @@ fn test_function_call_with_no_arguments_defaults_to_empty_json_object() {
     t.process_line(
         r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_noargs","function":{"name":"wait","arguments":""}}]}}]}"#,
     );
-    let finish = t.process_line(
-        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
-    );
+    let finish = t
+        .process_line(r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#);
 
     let args_done = finish
         .iter()
@@ -242,7 +241,8 @@ fn test_interleaved_reasoning_and_content_single_block() {
         .any(|e| e.contains("response.output_item.added") && e.contains("\"type\":\"reasoning\"")));
 
     // Content arrives, closing the reasoning block
-    let e2 = t.process_line(r#"data: {"choices":[{"index":0,"delta":{"content":"Answer part 1"}}]}"#);
+    let e2 =
+        t.process_line(r#"data: {"choices":[{"index":0,"delta":{"content":"Answer part 1"}}]}"#);
     assert!(e2
         .iter()
         .any(|e| e.contains("response.reasoning_summary_text.done")));
@@ -257,7 +257,8 @@ fn test_interleaved_reasoning_and_content_single_block() {
     );
     assert!(
         !e3.iter()
-            .any(|e| e.contains("response.output_item.added") && e.contains("\"type\":\"reasoning\"")),
+            .any(|e| e.contains("response.output_item.added")
+                && e.contains("\"type\":\"reasoning\"")),
         "must not reopen a reasoning block after it was closed for this turn"
     );
     // The stray reasoning tokens are routed to the message stream instead.
@@ -267,9 +268,8 @@ fn test_interleaved_reasoning_and_content_single_block() {
 
     // More content, then finish.
     t.process_line(r#"data: {"choices":[{"index":0,"delta":{"content":"Answer part 2"}}]}"#);
-    let finish = t.process_line(
-        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
-    );
+    let finish =
+        t.process_line(r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#);
 
     // Only ONE reasoning item should have been closed (from e2). No
     // additional reasoning output_item.done should appear at finish.
@@ -284,7 +284,10 @@ fn test_interleaved_reasoning_and_content_single_block() {
         .unwrap();
     // Exactly one reasoning item in the final output — not two.
     let reasoning_item_count = completed.matches("\"type\":\"reasoning\"").count();
-    assert_eq!(reasoning_item_count, 0, "message-only completed output should not contain a second reasoning item");
+    assert_eq!(
+        reasoning_item_count, 0,
+        "message-only completed output should not contain a second reasoning item"
+    );
     // The message text should contain all parts merged together.
     assert!(completed.contains("Answer part 1"));
     assert!(completed.contains("stray thought"));

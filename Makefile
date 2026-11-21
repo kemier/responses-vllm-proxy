@@ -5,6 +5,13 @@
 #   make uninstall  remove the installed copy (does not stop a running proxy)
 #   make clean      cargo clean
 #
+# NOTE: `make` targets are unusable as-is. The `install` recipe's @printf
+# argument contains a real newline, which ends the recipe line and leaves the
+# next line (`exec $(PREFIX)/start.sh "$$@"`) unprefixed — make stops the whole
+# file at that point ("missing separator"), so even `make build` fails.
+# Use the documented commands below instead (start.sh, cargo build --release,
+# cargo test, cargo clippy) until that recipe is fixed to a single line.
+#
 # Override install location:
 #   make install PREFIX=/opt/vllm-proxy
 

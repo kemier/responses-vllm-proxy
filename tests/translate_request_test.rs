@@ -1,6 +1,6 @@
+use serde_json::{json, Value};
 use vllm_proxy::translate_request::inject_thinking;
 use vllm_proxy::translate_request::responses_to_chat_completions;
-use serde_json::{json, Value};
 
 #[test]
 fn test_simple_text_input() {
@@ -123,10 +123,7 @@ fn test_function_call_empty_arguments_normalized_to_empty_json_object() {
     });
     let out = responses_to_chat_completions("glm", &req, true);
     let messages = out["messages"].as_array().unwrap();
-    assert_eq!(
-        messages[1]["tool_calls"][0]["function"]["arguments"],
-        "{}"
-    );
+    assert_eq!(messages[1]["tool_calls"][0]["function"]["arguments"], "{}");
 
     // Missing `arguments` field entirely should also default to "{}".
     let req2 = json!({
@@ -139,10 +136,7 @@ fn test_function_call_empty_arguments_normalized_to_empty_json_object() {
     });
     let out2 = responses_to_chat_completions("glm", &req2, true);
     let messages2 = out2["messages"].as_array().unwrap();
-    assert_eq!(
-        messages2[1]["tool_calls"][0]["function"]["arguments"],
-        "{}"
-    );
+    assert_eq!(messages2[1]["tool_calls"][0]["function"]["arguments"], "{}");
 }
 
 #[test]
@@ -174,8 +168,7 @@ fn test_function_call_truncated_json_arguments_repaired() {
         .as_str()
         .expect("arguments must be a string");
     // The repaired arguments MUST be valid JSON — that is the whole point.
-    serde_json::from_str::<serde_json::Value>(args)
-        .expect("repaired arguments must be valid JSON");
+    serde_json::from_str::<serde_json::Value>(args).expect("repaired arguments must be valid JSON");
     // The raw attempted text is preserved so the model still sees it.
     assert!(args.contains("bash"));
 }
@@ -194,10 +187,7 @@ fn test_function_call_valid_arguments_passed_through_unchanged() {
     });
     let out = responses_to_chat_completions("glm", &req, true);
     let messages = out["messages"].as_array().unwrap();
-    assert_eq!(
-        messages[0]["tool_calls"][0]["function"]["arguments"],
-        valid
-    );
+    assert_eq!(messages[0]["tool_calls"][0]["function"]["arguments"], valid);
 }
 
 #[test]

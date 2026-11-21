@@ -19,12 +19,12 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use vllm_proxy::main::config::Config;
-use vllm_proxy::main::{handle_messages, AppState};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower::util::ServiceExt;
+use vllm_proxy::main::config::Config;
+use vllm_proxy::main::{handle_messages, AppState};
 
 static TEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -185,7 +185,10 @@ async fn instream_error_surfaces_as_an_error_event() {
         sse.contains("event: error"),
         "client must receive an error event, got:\n{sse}"
     );
-    assert!(sse.contains("503"), "error should carry the upstream code:\n{sse}");
+    assert!(
+        sse.contains("503"),
+        "error should carry the upstream code:\n{sse}"
+    );
     assert!(
         sse.contains("api_error"),
         "error should be typed for the client:\n{sse}"
@@ -222,9 +225,18 @@ async fn partial_output_then_error_closes_the_block_and_reports() {
         streaming_request(),
     )
     .await;
-    assert!(sse.contains("partial answer"), "partial text must survive:\n{sse}");
-    assert!(sse.contains("content_block_stop"), "open block must close:\n{sse}");
-    assert!(sse.contains("event: error"), "error must still surface:\n{sse}");
+    assert!(
+        sse.contains("partial answer"),
+        "partial text must survive:\n{sse}"
+    );
+    assert!(
+        sse.contains("content_block_stop"),
+        "open block must close:\n{sse}"
+    );
+    assert!(
+        sse.contains("event: error"),
+        "error must still surface:\n{sse}"
+    );
     assert!(
         !sse.contains("message_stop"),
         "an aborted turn must not report completion:\n{sse}"
@@ -264,7 +276,11 @@ async fn non_streaming_error_object_in_200_response_is_reported() {
     // Must NOT be 200. A 200 with an error body makes the Anthropic SDK report
     // "API returned an empty or malformed response (HTTP 200)".
     assert_ne!(status, StatusCode::OK, "got: {body}");
-    assert_eq!(status.as_u16(), 503, "should preserve the upstream code: {body}");
+    assert_eq!(
+        status.as_u16(),
+        503,
+        "should preserve the upstream code: {body}"
+    );
     let parsed: Value = serde_json::from_str(body.trim()).expect("should be JSON");
     assert_eq!(parsed["type"], "error", "got: {body}");
     assert_eq!(parsed["error"]["type"], "api_error");
@@ -299,7 +315,10 @@ async fn context_overflow_becomes_a_recoverable_prompt_too_long_error() {
         "an over-long prompt is a 400 regardless of the backend's status: {body}"
     );
     let parsed: Value = serde_json::from_str(body.trim()).expect("should be JSON");
-    assert_eq!(parsed["error"]["type"], "invalid_request_error", "got: {body}");
+    assert_eq!(
+        parsed["error"]["type"], "invalid_request_error",
+        "got: {body}"
+    );
 
     let msg = parsed["error"]["message"].as_str().unwrap();
     assert_eq!(msg, "prompt is too long: 196609 tokens > 196608 maximum");

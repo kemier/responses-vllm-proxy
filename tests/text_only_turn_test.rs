@@ -8,8 +8,8 @@
 // block. The proxy detects the instruction and strips the tools so the
 // backend must answer in prose.
 
-use vllm_proxy::main::is_text_only_turn;
 use serde_json::json;
+use vllm_proxy::main::is_text_only_turn;
 
 /// The exact preamble Claude Code CLI prepends to a compaction prompt.
 const COMPACT_PREAMBLE: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far.";
@@ -100,5 +100,7 @@ fn missing_or_malformed_messages_is_not_text_only() {
     assert!(!is_text_only_turn(&json!({ "messages": "not-an-array" })));
     assert!(!is_text_only_turn(&json!({ "messages": [] })));
     // A user message with no content field at all.
-    assert!(!is_text_only_turn(&json!({ "messages": [{ "role": "user" }] })));
+    assert!(!is_text_only_turn(
+        &json!({ "messages": [{ "role": "user" }] })
+    ));
 }

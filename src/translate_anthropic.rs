@@ -95,7 +95,11 @@ pub fn anthropic_to_chat_completions_with_vision(
                     // system prompt delivered through `messages` instead of the
                     // top-level `system` field — keep it a system message. Only
                     // mid-conversation ones are re-roled to user in place.
-                    let role_out = if messages.is_empty() { "system" } else { "user" };
+                    let role_out = if messages.is_empty() {
+                        "system"
+                    } else {
+                        "user"
+                    };
                     messages.push(json!({"role": role_out, "content": text}));
                 }
                 continue;
@@ -1988,8 +1992,8 @@ impl AnthropicStreamTranslator {
         // model, which routinely skips the prose preamble before its tool
         // calls: the webview rendered the same 1.3k–3.5k chars twice per
         // turn, once as thought and once as text.
-        let has_tool_use = self.pending_tool_calls.iter().any(|t| !t.name.is_empty())
-            || self.inline_tool_emitted;
+        let has_tool_use =
+            self.pending_tool_calls.iter().any(|t| !t.name.is_empty()) || self.inline_tool_emitted;
         if !self.text_ever_emitted && !self.reasoning_text.is_empty() && !has_tool_use {
             events.push(self.text_block_start_event(self.current_block_index));
             let reasoning = std::mem::take(&mut self.reasoning_text);
@@ -2781,7 +2785,10 @@ mod tests {
         assert_eq!(last_user_text_excerpt(&body, 80), "look at the screenshot");
         replace_anthropic_images(
             &mut body,
-            &["[vision] red button".to_string(), "[vision] stack trace".to_string()],
+            &[
+                "[vision] red button".to_string(),
+                "[vision] stack trace".to_string(),
+            ],
         );
         let inner = &body["messages"][2]["content"][0]["content"];
         assert_eq!(inner[0]["text"], "file.png");
@@ -2822,11 +2829,11 @@ mod tests {
             "data: [DONE]",
         ]);
         let joined = events.join("\n");
-        assert!(joined.contains("thinking_delta"), "thinking forwarded: {joined}");
         assert!(
-            joined.contains("tool_use"),
-            "tool call forwarded: {joined}"
+            joined.contains("thinking_delta"),
+            "thinking forwarded: {joined}"
         );
+        assert!(joined.contains("tool_use"), "tool call forwarded: {joined}");
         assert!(
             !joined.contains("\"text_delta\""),
             "no text may be synthesized from reasoning when tool calls exist: {joined}"

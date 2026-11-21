@@ -22,10 +22,10 @@
 //! throttle / context overflow) marks the root span; an upstream transport
 //! error or non-2xx marks the child.
 
-use opentelemetry::{Context, KeyValue, global};
-use opentelemetry::trace::{SpanKind, Status, Tracer, TraceContextExt};
-use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry::trace::{SpanKind, Status, TraceContextExt, Tracer};
+use opentelemetry::{global, Context, KeyValue};
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use serde_json::Value;
 
 /// Install the OTLP/HTTP span pipeline if `OTEL_TRACES_ENDPOINT` is set.
@@ -33,7 +33,9 @@ use serde_json::Value;
 /// they end, so a dev run shows every request in the web UI without waiting
 /// for a batch to fill or for process exit.
 pub fn init_from_env() -> Option<SdkTracerProvider> {
-    let endpoint = std::env::var("OTEL_TRACES_ENDPOINT").ok().filter(|s| !s.is_empty());
+    let endpoint = std::env::var("OTEL_TRACES_ENDPOINT")
+        .ok()
+        .filter(|s| !s.is_empty());
     endpoint.as_ref()?;
     let exporter = SpanExporter::builder()
         .with_http()
@@ -138,7 +140,10 @@ pub fn attempt_attrs(attempts: u32) -> Vec<KeyValue> {
 /// the proxy's own estimate — exact upstream usage on the streaming path
 /// lives inside the spawned SSE task and stays a documented gap.
 pub fn estimated_input_attrs(estimated: usize) -> Vec<KeyValue> {
-    vec![kv("proxy.estimated_input_tokens", &format!("{}", estimated))]
+    vec![kv(
+        "proxy.estimated_input_tokens",
+        &format!("{}", estimated),
+    )]
 }
 
 /// Config fingerprint backing proxy.config.version (Q52 "config version"

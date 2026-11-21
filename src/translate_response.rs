@@ -17,7 +17,6 @@ fn split_namespaced_tool_name(full_name: &str) -> (Option<String>, String) {
     (None, full_name.to_string())
 }
 
-
 /// Return the byte length of the longest suffix of `text` that is also a
 /// prefix of `tag`. Used to detect partial tag matches at chunk boundaries.
 ///
@@ -452,7 +451,6 @@ impl ResponseTranslator {
                     self.finish_reason = finish_reason.to_string();
                 }
 
-
                 // reasoning_content — some vLLM backends (DeepSeek, Qwen3) use
                 // delta.reasoning_content for reasoning tokens.
                 // reasoning — GLM-5.2 vLLM uses delta.reasoning instead.
@@ -471,10 +469,15 @@ impl ResponseTranslator {
                     .or_else(|| delta.get("reasoning").and_then(|v| v.as_str()));
                 if let Some(rc) = rc {
                     if !rc.is_empty() {
-                        logger::debug("translate_response", &format!(
-                            "[delta] idx={} reasoning_content (len={}): {:?}",
-                            idx, rc.len(), &rc[..rc.len().min(200)]
-                        ));
+                        logger::debug(
+                            "translate_response",
+                            &format!(
+                                "[delta] idx={} reasoning_content (len={}): {:?}",
+                                idx,
+                                rc.len(),
+                                &rc[..rc.len().min(200)]
+                            ),
+                        );
                         let events = self.handle_reasoning_content(idx, rc);
                         out.extend(events);
                     }
@@ -485,10 +488,15 @@ impl ResponseTranslator {
                 // before content closes it via stop_reasoning().
                 if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
                     if !content.is_empty() {
-                        logger::debug("translate_response", &format!(
-                            "[delta] idx={} content (len={}): {:?}",
-                            idx, content.len(), &content[..content.len().min(200)]
-                        ));
+                        logger::debug(
+                            "translate_response",
+                            &format!(
+                                "[delta] idx={} content (len={}): {:?}",
+                                idx,
+                                content.len(),
+                                &content[..content.len().min(200)]
+                            ),
+                        );
                         let events = self.handle_content(idx, content);
                         out.extend(events);
                     }
@@ -497,9 +505,10 @@ impl ResponseTranslator {
                 // Log all delta keys for debugging
                 if let Some(obj) = delta.as_object() {
                     let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
-                    logger::debug("translate_response", &format!(
-                        "[delta] idx={} delta_keys={:?}", idx, keys
-                    ));
+                    logger::debug(
+                        "translate_response",
+                        &format!("[delta] idx={} delta_keys={:?}", idx, keys),
+                    );
                 }
 
                 // Tool calls
@@ -1326,7 +1335,11 @@ impl ResponseTranslator {
         // Codex treats the truncated output as a complete turn — the response
         // silently ends mid-sentence.
         let is_truncated = self.finish_reason == "length";
-        let status = if is_truncated { "incomplete" } else { "completed" };
+        let status = if is_truncated {
+            "incomplete"
+        } else {
+            "completed"
+        };
 
         let mut response = json!({
             "id": self.response_id,
@@ -1702,7 +1715,10 @@ fn number_after(haystack: &str, marker: &str) -> Option<u64> {
 pub fn extract_upstream_error(parsed: &Value) -> Option<(u16, String)> {
     // Shape 2: {"error":{"message":"...","code":NNN}}
     if let Some(err_obj) = parsed.get("error").and_then(|e| e.as_object()) {
-        let msg = err_obj.get("message").and_then(|m| m.as_str()).unwrap_or("");
+        let msg = err_obj
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("");
         let code = err_obj.get("code").and_then(|c| c.as_u64()).unwrap_or(0) as u16;
         if !msg.is_empty() || code > 0 {
             return Some((if code == 0 { 502 } else { code }, msg.to_string()));
@@ -1774,7 +1790,11 @@ pub fn chat_completion_to_response(raw: &Value, request_json: Option<&Value>) ->
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let is_truncated = finish_reason == "length";
-    let status = if is_truncated { "incomplete" } else { "completed" };
+    let status = if is_truncated {
+        "incomplete"
+    } else {
+        "completed"
+    };
 
     let mut resp = json!({
         "id": response_id,
@@ -2019,7 +2039,9 @@ mod tests {
         ]);
 
         let completed = find_completed_event(&events).expect("should have response.completed");
-        let response = completed.get("response").expect("should have response field");
+        let response = completed
+            .get("response")
+            .expect("should have response field");
         assert_eq!(
             response.get("status").and_then(|s| s.as_str()),
             Some("completed"),
@@ -2043,7 +2065,9 @@ mod tests {
         ]);
 
         let completed = find_completed_event(&events).expect("should have response.completed");
-        let response = completed.get("response").expect("should have response field");
+        let response = completed
+            .get("response")
+            .expect("should have response field");
         assert_eq!(
             response.get("status").and_then(|s| s.as_str()),
             Some("incomplete"),
@@ -2071,7 +2095,9 @@ mod tests {
         ]);
 
         let completed = find_completed_event(&events).expect("should have response.completed");
-        let response = completed.get("response").expect("should have response field");
+        let response = completed
+            .get("response")
+            .expect("should have response field");
         assert_eq!(
             response.get("status").and_then(|s| s.as_str()),
             Some("completed"),
@@ -2095,7 +2121,9 @@ mod tests {
         ]);
 
         let completed = find_completed_event(&events).expect("should have response.completed");
-        let response = completed.get("response").expect("should have response field");
+        let response = completed
+            .get("response")
+            .expect("should have response field");
         assert_eq!(
             response.get("status").and_then(|s| s.as_str()),
             Some("completed"),
@@ -2186,12 +2214,12 @@ mod tests {
         let completed = events
             .iter()
             .find_map(|ev| serde_json::from_str::<Value>(ev).ok())
-            .filter(|v| {
-                v.get("type").and_then(|t| t.as_str()) == Some("response.completed")
-            })
+            .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("response.completed"))
             .expect("should have response.completed event");
 
-        let response = completed.get("response").expect("should have response field");
+        let response = completed
+            .get("response")
+            .expect("should have response field");
         assert_eq!(
             response.get("status").and_then(|s| s.as_str()),
             Some("incomplete"),
