@@ -461,6 +461,7 @@ fn convert_anthropic_tool(tool: &Value, add_noargs_placeholder: bool) -> Option<
 ///      "high"|"xhigh"|"max"). low, medium, and high pass through.
 ///   2. `thinking` — classic Anthropic shape ({"type":"disabled"} or
 ///      {"type":"enabled","budget_tokens":N}); budget is folded onto levels.
+///
 /// Returns None when neither is present → the template's own default applies
 /// (xhigh for Qwen3.8).
 pub fn map_effort_to_reasoning_effort(body: &Value) -> Option<String> {

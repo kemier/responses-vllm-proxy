@@ -190,13 +190,19 @@ impl Config {
         for (idx, p) in cfg.openai_compatibility.iter().enumerate() {
             for m in &p.models {
                 let target = UpstreamTarget{ provider_idx: idx, backend_model: m.name.clone() };
+                // First declaration wins for the PLAIN alias — two machines
+                // carrying the same alias must not shadow each other (see
+                // tests/config_test.rs::test_qualified_alias_picks_machine).
+                // The qualified `provider/alias` form is namespaced, so it
+                // overwrites instead: a stale qualified entry from an earlier
+                // provider must not keep pointing at the wrong machine.
                 if !cfg.model_lookup.contains_key(&m.alias) {
                     cfg.model_lookup.insert(m.alias.clone(), target.clone());
                 }
-                let qualified = format!("{}/{}", p.name, m.alias);
-                if !cfg.model_lookup.contains_key(&qualified) {
-                    cfg.model_lookup.insert(qualified, target.clone());
-                }
+                cfg.model_lookup.insert(
+                    format!("{}/{}", p.name, m.alias),
+                    target.clone(),
+                );
             }
         }
         // Resolve per-provider upstream keys from env so the tracked config
@@ -224,7 +230,7 @@ impl Config {
         self.openai_compatibility
             .iter()
             .position(|p| p.name == "default")
-            .unwrap_or_else(|| 0)
+            .unwrap_or(0)
     }
 
     /// Resolve a requested model key to the provider that should serve it.
@@ -288,6 +294,13 @@ impl Config {
     /// plain alias, a `provider/alias` qualified alias, or a backend model name.
     pub fn model_tags(&self, alias: &str) -> Option<&[String]> {
         self.model_entry(alias).and_then(|m| m.tags.as_deref())
+    }
+
+    /// True when the alias (or its resolved backend name) carries `tag`.
+    pub fn model_has_tag(&self, alias: &str, tag: &str) -> bool {
+        self.model_tags(alias)
+            .map(|tags| tags.iter().any(|t| t == tag))
+            .unwrap_or(false)
     }
 
     /// Declared context window for a model alias, from `context_length` in the

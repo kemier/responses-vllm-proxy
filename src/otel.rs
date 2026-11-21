@@ -34,9 +34,7 @@ use serde_json::Value;
 /// for a batch to fill or for process exit.
 pub fn init_from_env() -> Option<SdkTracerProvider> {
     let endpoint = std::env::var("OTEL_TRACES_ENDPOINT").ok().filter(|s| !s.is_empty());
-    if endpoint.is_none() {
-        return None;
-    }
+    endpoint.as_ref()?;
     let exporter = SpanExporter::builder()
         .with_http()
         .with_endpoint(endpoint.unwrap())
