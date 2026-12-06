@@ -32,11 +32,16 @@ max-concurrent-per-model: 3
 # the GPU gate. This is the working "limit subagents to 1" at CLI 2.1.204,
 # where MAX_CONCURRENT_SUBAGENTS doesn't exist.
 model-concurrency:
+    "qwen4-35b-a3b-ud-q4_k_xl": 1
     "qwen3.8-4b-distill": 1
     "qwen3.8-4b-distill-nothink": 1
     "qwen3:30b-a3b": 1
     "qwen3.6:35b": 1
     "qwen2.5:7b": 1
+    # gpu-1050 runs llama.cpp on a 4-core i5-7300HQ with no GPU headroom to
+    # spare (see the gpu1050 backend note above). Same reasoning as the Mac
+    # entries: one inference at a time, queue the rest.
+    "qwen3-4b": 1
 # Transport-level retry (send_upstream_retry in src/main.rs): re-sends only when
 # reqwest never got response headers (dead socket / upstream mid-restart). An
 # HTTP 4xx/5xx from the backend is a real answer and is NEVER re-sent — that
@@ -66,6 +71,10 @@ log-dir: "logs"
 # Set to true to diagnose hallucination caused by missing system prompt on incremental requests.
 log-turn-debug: false
 
+# Strata pack tokenizer for the Ubuntu Qwen4 model (vocab.json + merges.txt).
+# The overflow guard tokenizes with this Qwen BPE instead of character weights.
+tokenizer-dir: "tokenizers/qwen4-35b-a3b-ud-q4_k_xl"
+
 # Upstream servers. The proxy routes PER MODEL: the provider declaring the
 # requested alias serves it, so one ANTHROPIC_BASE_URL can front several
 # machines. The provider named "default" is the fallback for any slug the
@@ -80,22 +89,20 @@ openai-compatibility:
       prefix: "default"
       base-url: "http://192.168.124.14:8080/v1"
       api-key-env: "STRATA_UBUNTU_KEY"
-      # 2026-11-04: switched back from DeepSeek-V4.1-Flash to the Qwen
-      # coder pack (qwen3.8-flash-next-coder-iq1_m, VISION=no). Images are
-      # captioned via vision-model (Mac Ollama) before this backend.
+      # 2026-12-05: Ubuntu Strata now serves Qwen4-35B-A3B UD-Q4_K_XL
+      # (1M context, vision on). deepseek-v4.1-flash still maps here for
+      # older clients; the old coder alias was removed from the catalog.
       models:
-          - name: qwen3.8-flash-next-coder-iq1_m
-            alias: qwen3.8-flash-next-coder-iq1_m
-            context_length: 262144
-            tags: [coding, reasoning]
-            input_modalities: [text]
-          # Keep DeepSeek slug resolvable if/when dsv41 container is brought
-          # back; today the default upstream is Qwen again.
-          - name: qwen3.8-flash-next-coder-iq1_m
+          - name: qwen4-35b-a3b-ud-q4_k_xl
+            alias: qwen4-35b-a3b-ud-q4_k_xl
+            context_length: 1048576
+            tags: [coding, reasoning, vision]
+            input_modalities: [text, image]
+          - name: qwen4-35b-a3b-ud-q4_k_xl
             alias: deepseek-v4.1-flash
-            context_length: 262144
-            tags: [coding, reasoning]
-            input_modalities: [text]
+            context_length: 1048576
+            tags: [coding, reasoning, vision]
+            input_modalities: [text, image]
     - name: "mac"
       prefix: "mac"
       base-url: "http://127.0.0.1:11434/v1"
@@ -142,6 +149,35 @@ openai-compatibility:
             alias: bge-m3
             context_length: 8192
             tags: [embedding]
-# Fallback captioner for text-only backends (Qwen coder has VISION=no).
-# Image blocks are described here before the coding model sees them.
+    # gpu-1050 — llama.cpp (Debian 8681), CPU only. Added 2026-12-06 to take
+    # memory L1/L2 extraction off the Mac: qwen3.6:35b holds 22.1 GB resident
+    # there, and with the rest of the desktop the box runs at ~64 MB free with
+    # 90% of swap consumed. Real-time audio (coreaudiod) is the first thing to
+    # fail when that happens.
+    #
+    # Measured, same prompt as the Mac comparison: 3.36 s round trip, 28
+    # completion tokens (~8.3 tok/s) on a 4-core i5-7300HQ. The Mac's MoE did
+    # the extraction in 6.3 s, so this is not slower in wall-clock despite the
+    # much weaker hardware — L1 output is only a few hundred tokens.
+    #
+    # ctx-size MUST stay bounded. The GGUF's native context is 262144, and
+    # llama.cpp will try to allocate KV cache for all of it: an unbounded run
+    # died with "ggml_aligned_malloc: insufficient memory (attempted to
+    # allocate 36864.00 MB)" on a 15 GB box. Launch with --ctx-size 4096.
+    #
+    # WARNING: this host hard-locks under ONNX Runtime's CUDA execution
+    # provider (twice on 2026-12-06, requiring a power cycle). CTranslate2's
+    # CUDA path is fine; llama.cpp here is deliberately CPU-only. Do not add
+    # --gpu-layer or any CUDA flag without reproducing that first.
+    - name: "gpu1050"
+      prefix: "gpu1050"
+      base-url: "http://192.168.124.100:8390/v1"
+      models:
+          - name: qwen3-4b
+            alias: qwen34b
+            context_length: 4096
+            tags: [fast]
+# Fallback captioner only for text-only backends. Ubuntu Qwen4 declares
+# input_modalities [text, image], so images go straight to Strata; this
+# remains for any remaining text-only alias that somehow receives an image.
 vision-model: qwen36-35b
