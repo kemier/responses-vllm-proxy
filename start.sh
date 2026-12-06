@@ -1,6 +1,10 @@
 #!/bin/bash
 # Start vllm-proxy (Rust) — a standard no-auth vLLM OpenAI-compatible proxy.
 #
+# Tracing (optional): OTEL_TRACES_ENDPOINT and LANGFUSE_PUBLIC_KEY /
+# LANGFUSE_SECRET_KEY / LANGFUSE_HOST. The process reads the environment
+# first, then ./.env, then ../agent-core/.env. Restart after changing them.
+#
 # Usage:
 #   ./start.sh --rebuild  Rebuild then restart
 #   ./start.sh            Start the proxy (build if needed)

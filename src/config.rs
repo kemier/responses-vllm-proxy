@@ -59,6 +59,12 @@ pub struct Config {
     /// Absent means no catalog: every window/modality comes from config.yaml.
     #[serde(default)]
     pub model_catalog: Option<String>,
+    /// Directory with the Strata pack tokenizer (`vocab.json`, `merges.txt`).
+    /// When set, the context-overflow guard counts with that Qwen2 BPE instead
+    /// of the character-weight estimate. A missing file fails startup: a wrong
+    /// count is what rejected prompts the model could still accept.
+    #[serde(default)]
+    pub tokenizer_dir: Option<String>,
     /// Ollama (or other) model that accepts images. When a `/v1/messages`
     /// request carries an image and the selected model is text-only, the proxy
     /// asks this model to describe the image and splices that text into the
@@ -180,6 +186,10 @@ impl Config {
         // for absolute paths.
         cfg.model_catalog = cfg
             .model_catalog
+            .as_ref()
+            .map(|p| shellexpand::tilde(p).to_string());
+        cfg.tokenizer_dir = cfg
+            .tokenizer_dir
             .as_ref()
             .map(|p| shellexpand::tilde(p).to_string());
         if cfg.debug {
@@ -318,6 +328,28 @@ impl Config {
     /// provider block. Same matching rules as `model_tags`.
     pub fn model_context_window(&self, alias: &str) -> Option<u64> {
         self.model_entry(alias).and_then(|m| m.context_length)
+    }
+
+    /// Window for a name that config.yaml does not declare.
+    ///
+    /// `upstream_for` forwards that name to the default provider and echoes it
+    /// as the model id. The overflow guard has to use that provider's window:
+    /// a hardcoded default rejects requests the server would still run. Returns
+    /// the provider's `context_length` when every model that declares one
+    /// agrees. `None` when the name is declared, the provider declares no
+    /// window, or its models disagree.
+    pub fn undeclared_served_context_window(&self, alias: &str) -> Option<u64> {
+        if self.model_entry(alias).is_some() || self.openai_compatibility.is_empty() {
+            return None;
+        }
+        let provider = self.openai_compatibility.get(self.default_provider_idx())?;
+        let mut windows = provider.models.iter().filter_map(|m| m.context_length);
+        let first = windows.next()?;
+        if windows.all(|w| w == first) {
+            Some(first)
+        } else {
+            None
+        }
     }
 
     /// Declared input modalities for a model alias. Same matching rules as

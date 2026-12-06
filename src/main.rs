@@ -448,14 +448,19 @@ async fn throttle_model(
 
 /// Look up a model's context window.
 ///
-/// Two sources, in priority order:
+/// Sources, in priority order:
 /// 1. The provider block in `config.yaml` (`context_length`), which is what
 ///    `/v1/models` already advertises — so the guard and the advertisement
 ///    can never disagree.
 /// 2. The Codex model catalog (`slug` + `context_window`), kept for the
 ///    Anthropic-hosted slugs Codex itself brings up.
+/// 3. The default provider's window, when this name is undeclared and every
+///    model that provider serves agrees on one `context_length`. Those names
+///    (Claude Code's `strata-ubuntu`) are forwarded unchanged and the server
+///    runs them; a hardcoded fallback rejects requests it would still serve.
 ///
-/// Falls back to `DEFAULT_CONTEXT_WINDOW` when neither lists the model.
+/// Falls back to `DEFAULT_CONTEXT_WINDOW` when none of those apply, including
+/// when the default provider's models disagree on a window.
 pub fn get_context_window(state: &AppState, model_alias: &str) -> u64 {
     if let Some(ctx) = state.cfg.model_context_window(model_alias) {
         return ctx;
@@ -470,6 +475,9 @@ pub fn get_context_window(state: &AppState, model_alias: &str) -> u64 {
                 }
             }
         }
+    }
+    if let Some(ctx) = state.cfg.undeclared_served_context_window(model_alias) {
+        return ctx;
     }
     DEFAULT_CONTEXT_WINDOW
 }
@@ -835,7 +843,7 @@ async fn main() {
         logger::info(
             "main",
             &format!(
-                "Model catalog not found at {} — model windows and modalities come from config.yaml (DEFAULT_CONTEXT_WINDOW {} only for slugs neither lists)",
+                "Model catalog not found at {} — model windows come from config.yaml; an undeclared name uses the default provider's window when its models agree, else DEFAULT_CONTEXT_WINDOW {}",
                 catalog_path.unwrap(), DEFAULT_CONTEXT_WINDOW
             ),
         );
@@ -5691,10 +5699,47 @@ openai-compatibility:
     }
 
     #[test]
-    fn context_window_falls_back_to_default_for_unknown_slug() {
+    fn undeclared_name_uses_the_default_providers_agreed_window() {
+        // Claude Code still calls the Ubuntu server "strata-ubuntu". That name
+        // is not a catalog alias; upstream_for echoes it and Strata runs it.
+        // The overflow guard has to use the window that server actually has,
+        // not DEFAULT_CONTEXT_WINDOW, or a ~130k prompt is rejected at 196608
+        // while the model is 1M.
         let state = state_with_provider_models(None);
+        assert!(state.cfg.upstream_target("strata-ubuntu").is_none());
+        assert_eq!(get_context_window(&state, "strata-ubuntu"), 262144);
+    }
+
+    #[test]
+    fn undeclared_name_keeps_default_when_provider_windows_disagree() {
+        let yaml = r#"
+port: 8317
+auth-dir: "/tmp"
+openai-compatibility:
+  - name: "default"
+    prefix: "default"
+    base-url: "http://192.168.124.14:8080/v1"
+    models:
+      - name: big
+        alias: big
+        context_length: 1048576
+      - name: small
+        alias: small
+        context_length: 32768
+"#;
+        let cfg: config::Config = serde_yaml::from_str(yaml).expect("test config");
+        let state = AppState {
+            cfg: Arc::new(cfg),
+            http_client: reqwest::Client::new(),
+            model_catalog: Arc::new(None),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            rate_limiter: Arc::new(RateLimiter::new(0)),
+            model_throttle: Arc::new(ModelThrottle::new(3, &std::collections::HashMap::new())),
+            conn_id_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            vision_caption_cache: new_vision_caption_cache(),
+        };
         assert_eq!(
-            get_context_window(&state, "slug-nobody-declares"),
+            get_context_window(&state, "strata-ubuntu"),
             DEFAULT_CONTEXT_WINDOW,
         );
     }
