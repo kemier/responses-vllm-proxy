@@ -175,7 +175,18 @@ openai-compatibility:
       models:
           - name: qwen3-4b
             alias: qwen34b
-            context_length: 4096
+            # 32768, not 4096. The memory gateway's skill.extraction stage asks
+            # for maxTokens 16384 (full SKILL.md in tool-call args) and its
+            # prompts run to ~6860 tokens, so prompt+max_tokens reaches ~23244.
+            # Declaring 4096 made the proxy reject every such request locally
+            # with "context-overflow ... > context_window 4096" before it ever
+            # reached upstream. The gateway config was written assuming a 32768
+            # window ("模型 ctx 32768"); match it.
+            #
+            # KV cache for 32768 on this model is ~4.5 GB on top of 2.33 GB of
+            # weights, leaving ~7.4 GiB free on the 15 GB box. Reserved, not
+            # spent — compute still scales with the tokens actually sent.
+            context_length: 32768
             tags: [fast]
 # Fallback captioner only for text-only backends. Ubuntu Qwen4 declares
 # input_modalities [text, image], so images go straight to Strata; this
