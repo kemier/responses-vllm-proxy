@@ -103,6 +103,18 @@ openai-compatibility:
             context_length: 1048576
             tags: [coding, reasoning, vision]
             input_modalities: [text, image]
+          # 2026-12-06: ACP sessions address this backend as "strata-ubuntu"
+          # (the acpEndpoints id in ~/.claude/settings.json). Without a catalog
+          # entry the alias resolved as unknown => text-only, so every pasted
+          # image fell through to the vision captioner on mac/qwen36-35b and
+          # pinned the 22 GB model on the Mac (starving CoreAudio again).
+          # Verified 2026-12-06: vLLM accepts image_url parts natively (red
+          # 32x32 test image described correctly), so declare vision here.
+          - name: strata-ubuntu
+            alias: strata-ubuntu
+            context_length: 1048576
+            tags: [coding, reasoning, vision]
+            input_modalities: [text, image]
     - name: "mac"
       prefix: "mac"
       base-url: "http://127.0.0.1:11434/v1"
@@ -186,6 +198,20 @@ openai-compatibility:
             # KV cache for 32768 on this model is ~4.5 GB on top of 2.33 GB of
             # weights, leaving ~7.4 GiB free on the 15 GB box. Reserved, not
             # spent — compute still scales with the tokens actually sent.
+            context_length: 32768
+            tags: [fast]
+          # Same weights, second alias, for subagents:
+          # CLAUDE_CODE_SUBAGENT_MODEL=gpu1050/qwen34b-subagent. Moving them here
+          # lets the Mac unload the 22 GB qwen3.6:35b, which is what starved
+          # real-time audio (coreaudiod could not start a queue at ~64 MB free).
+          # Costs throughput — 8.76 tok/s here vs 15.7 on the Mac MoE — but
+          # subagents are capped at CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=1.
+          #
+          # One catalog entry per alias, not a list: the config schema has a
+          # singular `alias` string and no plural form, which is how the mac
+          # backend already serves claude-sonnet-5 off qwen3.8-4b-distill-nothink.
+          - name: qwen3-4b
+            alias: qwen34b-subagent
             context_length: 32768
             tags: [fast]
 # Fallback captioner only for text-only backends. Ubuntu Qwen4 declares
