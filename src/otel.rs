@@ -36,6 +36,44 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use tokio::task_local;
+
+// ─── Inbound trace context (task-local) ─────────────────────────────────────
+//
+// `conn_id_middleware` (main.rs) extracts the W3C `traceparent`/`tracestate`
+// headers of every request and scopes them here, so `server_span` can join
+// the caller's trace (e.g. agent-core's chat span) without every handler
+// threading HeaderMap through. Same capture-then-rescope discipline as the
+// logger's CONN_ID/CLIENT_TAG task-locals: `tokio::spawn` does not inherit
+// them, spawned tasks that need them must re-scope explicitly.
+task_local! {
+    static TRACE_PARENT: Option<String>;
+    static TRACE_STATE: Option<String>;
+}
+
+/// Run `f` with an inbound trace-context scope. `None` values start fresh
+/// traces (no remote parent).
+pub async fn set_trace_context<F, R>(
+    traceparent: Option<&str>,
+    tracestate: Option<&str>,
+    f: F,
+) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    TRACE_PARENT
+        .scope(
+            traceparent.map(|s| s.to_string()),
+            TRACE_STATE.scope(tracestate.map(|s| s.to_string()), f),
+        )
+        .await
+}
+
+/// The ambient inbound `traceparent`, if the current task is inside a
+/// `set_trace_context` scope.
+pub fn current_traceparent() -> Option<String> {
+    TRACE_PARENT.try_get().ok().flatten()
+}
 
 const TRACING_KEYS: &[&str] = &[
     "OTEL_TRACES_ENDPOINT",
@@ -348,9 +386,32 @@ pub fn kv(key: &str, value: &str) -> KeyValue {
     KeyValue::new(key.to_string(), value.to_string())
 }
 
-/// Server-kind root span (the inbound HTTP request boundary).
+/// Server-kind root span (the inbound HTTP request boundary). When the
+/// current task carries an inbound W3C `traceparent` (set by
+/// `conn_id_middleware` via `set_trace_context`), the span joins the
+/// caller's trace instead of starting a new one.
 pub fn server_span(name: &str, attrs: Vec<KeyValue>) -> Context {
+    if let Some(traceparent) = current_traceparent() {
+        let tracestate = TRACE_STATE.try_get().ok().flatten();
+        return server_span_with_traceparent(name, Some(&traceparent), tracestate.as_deref(), attrs);
+    }
     root_span(name, SpanKind::Server, attrs)
+}
+
+/// Client attribution attrs from the ambient `CLIENT_TAG` task-local
+/// (set by `conn_id_middleware`). Tag form is `name/id`; unknown callers
+/// (background tasks) simply get no attrs. Langfuse can then filter spans
+/// by client type without parsing span names.
+pub fn client_attrs() -> Vec<KeyValue> {
+    let Some(tag) = crate::logger::current_client_tag() else {
+        return vec![];
+    };
+    let (name, id) = tag.split_once('/').unwrap_or((&tag, ""));
+    vec![
+        kv("client.name", name),
+        kv("client.id", id),
+        kv("client.tag", &tag),
+    ]
 }
 
 /// Client-kind child span (an outbound call to the upstream vLLM).
@@ -412,14 +473,16 @@ pub fn config_version() -> String {
 }
 
 /// Root-span attrs = operation name + config version (when the startup
-/// fingerprint succeeded). Every root span gets this so a trace can be
-/// pinned to the config.yaml revision that served it.
+/// fingerprint succeeded) + client attribution (when the request middleware
+/// resolved one). Every root span gets these so a trace can be pinned to
+/// the config.yaml revision and the client that triggered it.
 pub fn root_span_attrs(operation: &str) -> Vec<KeyValue> {
     let mut attrs: Vec<KeyValue> = vec![kv("gen_ai.operation.name", operation)];
     let version = config_version();
     if !version.is_empty() {
         attrs.push(kv("proxy.config.version", &version));
     }
+    attrs.extend(client_attrs());
     attrs
 }
 

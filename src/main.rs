@@ -1177,6 +1177,85 @@ fn resolve_conn_id(cache: &mut std::collections::HashMap<String, String>, key: &
     id
 }
 
+/// Validate a client-supplied header value for safe embedding in log lines
+/// and span attrs: printable ASCII, no control chars / `/` (tag separator) /
+/// `[` `]` (log line delimiters), bounded length. Returns `None` when the
+/// value is missing, empty, over-long, or contains anything suspicious —
+/// callers then fall through to the next attribution source.
+fn sanitize_header_value(raw: &str, max_len: usize) -> Option<String> {
+    let v = raw.trim();
+    if v.is_empty() || v.len() > max_len {
+        return None;
+    }
+    if v
+        .chars()
+        .all(|c| c.is_ascii_graphic() && c != '/' && c != '[' && c != ']')
+    {
+        Some(v.to_string())
+    } else {
+        None
+    }
+}
+
+/// Resolve the client attribution tag (`name/id`) for a request.
+///
+/// Priority (mirrors the LiteLLM-style `x-` header convention):
+/// 1. `X-Client-Name` + `X-Client-Id` headers (clients that adopted the
+///    convention: agent-core, claude-code-acp, vscode-acp, happier, …)
+/// 2. `X-Client-Name` alone → id falls back to the first 8 chars of conn_id
+///    (per-connection, not per-process — still distinguishes concurrent
+///    peers, just not restarts of the same client)
+/// 3. User-Agent sniffing for known unmodified clients (`claude-cli/…`,
+///    codex) → id falls back to conn_id
+/// 4. `unknown`
+///
+/// All header-derived parts go through `sanitize_header_value` (log/spans
+/// injection guard); the UA sniff maps to fixed literals, never raw input.
+fn resolve_client_tag(headers: &axum::http::HeaderMap, conn_id: &str) -> String {
+    let name = headers
+        .get("x-client-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| sanitize_header_value(v, 32));
+    let id = headers
+        .get("x-client-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| sanitize_header_value(v, 16));
+    let conn_short = &conn_id[..conn_id.len().min(8)];
+
+    if let Some(name) = name {
+        let id = id.unwrap_or_else(|| conn_short.to_string());
+        return logger::format_client_tag(&name, &id);
+    }
+    // UA fallback: only well-known prefixes map to fixed literals.
+    if let Some(ua) = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        if ua.starts_with("claude-cli") || ua.contains("claude-cli/") {
+            return logger::format_client_tag("claude-cli", conn_short);
+        }
+        if ua.contains("codex") {
+            return logger::format_client_tag("codex", conn_short);
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Extract the inbound W3C trace context headers, sanitized for length.
+/// Malformed/oversized values are dropped (the span starts a fresh trace).
+fn inbound_trace_context(headers: &axum::http::HeaderMap) -> (Option<String>, Option<String>) {
+    let tp = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| sanitize_header_value(v, 64));
+    let ts = headers
+        .get("tracestate")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| sanitize_header_value(v, 256));
+    (tp, ts)
+}
+
 /// Assigns a per-CONNECTION UUID (keyed by peer `SocketAddr`) to every HTTP
 /// request and stores it in a task-local so all `logger::` calls within the
 /// request (including `tokio::spawn`ed sub-tasks) share the same identifier.
@@ -1190,9 +1269,14 @@ fn resolve_conn_id(cache: &mut std::collections::HashMap<String, String>, key: &
 /// new connection gets a new port → a new UUID. The cache is bounded by
 /// `MAX_CONN_ID_CACHE` to avoid unbounded growth.
 ///
-/// For WebSocket upgrades, the conn_id cannot propagate through `on_upgrade`
-/// (it spawns a new task), so the WS handler sets it manually inside the
-/// upgrade closure (same as before).
+/// Also scopes the client attribution tag (`X-Client-Name`/`X-Client-Id`
+/// headers → User-Agent fallback → `unknown`) and the inbound W3C trace
+/// context (`traceparent`/`tracestate`) as task-locals, so log lines carry
+/// `[client]` and `otel::server_span` joins the caller's trace.
+///
+/// For WebSocket upgrades, the conn_id/client tag cannot propagate through
+/// `on_upgrade` (it spawns a new task), so the WS handler sets them manually
+/// inside the upgrade closure (same as before).
 async fn conn_id_middleware(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
@@ -1205,7 +1289,17 @@ async fn conn_id_middleware(
             recover_poisoned_lock(state.conn_id_cache.lock(), "peer->connection-id cache");
         resolve_conn_id(&mut cache, &key)
     };
-    logger::set_conn_id(&conn_id, next.run(request)).await
+    let client_tag = resolve_client_tag(request.headers(), &conn_id);
+    let (traceparent, tracestate) = inbound_trace_context(request.headers());
+    otel::set_trace_context(
+        traceparent.as_deref(),
+        tracestate.as_deref(),
+        logger::set_client_tag(
+            &client_tag,
+            logger::set_conn_id(&conn_id, next.run(request)),
+        ),
+    )
+    .await
 }
 
 // ─── Auth & Rate Limiting Middleware ─────────────────────────────────────────
@@ -1500,9 +1594,10 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
         let upstream_cancel = cancel_token.clone();
         let server_shutdown = state.shutdown.clone();
 
-        // Capture conn_id so the spawned task can re-scope it (tokio
-        // task-locals do not propagate into tokio::spawn).
+        // Capture conn_id + client tag so the spawned task can re-scope them
+        // (tokio task-locals do not propagate into tokio::spawn).
         let conn_id = logger::current_conn_id();
+        let client_tag = logger::current_client_tag();
 
         // Spawn the upstream reader task
         tokio::spawn(async move {
@@ -1705,13 +1800,9 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
                     }
                 }
             };
-            // Re-scope the conn_id so log lines in the spawned task
-            // share the same UUID as the parent request handler.
-            if let Some(id) = conn_id {
-                logger::set_conn_id(&id, inner).await;
-            } else {
-                inner.await;
-            }
+            // Re-scope conn_id + client tag so log lines in the spawned task
+            // share the same UUID and client attribution as the parent.
+            logger::set_conn_scope(conn_id, client_tag, inner).await;
         });
 
         // Convert the receiver into a stream for the response body.
@@ -1747,6 +1838,7 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
 pub async fn handle_responses_ws(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(_params): Query<Value>,
 ) -> Response {
     ws.on_upgrade(move |mut socket| async move {
@@ -1755,7 +1847,11 @@ pub async fn handle_responses_ws(
         // instances using the proxy simultaneously. Stored in task-local so
         // all log calls (including spawned sub-tasks) share it automatically.
         let conn_short = logger::new_conn_id();
-        logger::set_conn_id(&conn_short, async {
+        // Client attribution tag — task-locals do not survive `on_upgrade`'s
+        // spawn, so re-resolve here from the upgrade request's headers
+        // (same resolution as conn_id_middleware).
+        let client_tag = resolve_client_tag(&headers, &conn_short);
+        logger::set_client_tag(&client_tag, logger::set_conn_id(&conn_short, async {
         logger::info("ws", "WebSocket connection opened for /v1/responses");
 
         // ── Connection-reuse state ─────────────────────────────────────
@@ -2572,7 +2668,7 @@ pub async fn handle_responses_ws(
         }
 
         logger::info("ws", "WebSocket connection closed");
-        }).await
+        })).await
     })
 }
 
@@ -3190,6 +3286,7 @@ pub async fn handle_chat_completions(
                     mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(32);
 
                 let conn_id = logger::current_conn_id();
+                let client_tag = logger::current_client_tag();
                 tokio::spawn(async move {
                     let inner = async {
                         let mut stream = stream;
@@ -3399,11 +3496,7 @@ pub async fn handle_chat_completions(
                                 .await;
                         }
                     };
-                    if let Some(id) = conn_id {
-                        logger::set_conn_id(&id, inner).await;
-                    } else {
-                        inner.await;
-                    }
+                    logger::set_conn_scope(conn_id, client_tag, inner).await;
                 });
 
                 let translated_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -4347,6 +4440,7 @@ async fn continue_messages(
 
                 let model_for_translator = backend_model.clone();
                 let conn_id = logger::current_conn_id();
+                let client_tag = logger::current_client_tag();
                 tokio::spawn(async move {
                     let inner = async {
                         let mut translator = translate_anthropic::AnthropicStreamTranslator::new(
@@ -4548,11 +4642,7 @@ async fn continue_messages(
                             }
                         }
                     };
-                    if let Some(id) = conn_id {
-                        logger::set_conn_id(&id, inner).await;
-                    } else {
-                        inner.await;
-                    }
+                    logger::set_conn_scope(conn_id, client_tag, inner).await;
                 });
 
                 let translated_stream = tokio_stream::wrappers::ReceiverStream::new(rx);

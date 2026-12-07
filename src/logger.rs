@@ -15,6 +15,10 @@ struct LogRecord {
     module: String,
     message: String,
     conn_id: Option<String>,
+    /// Client attribution tag in `name/id` form (e.g. `claude-code-acp/a1b2c3d4`),
+    /// resolved once per request in `conn_id_middleware` from the
+    /// `X-Client-Name`/`X-Client-Id` headers (User-Agent fallback).
+    client: Option<String>,
 }
 
 // Task-local storage for the per-connection/request UUID.
@@ -28,6 +32,10 @@ struct LogRecord {
 // startup/shutdown), log lines show `[--------]` as before.
 task_local! {
     static CONN_ID: Option<String>;
+    /// Per-request client attribution tag (`name/id`), set alongside CONN_ID
+    /// in `conn_id_middleware`. Same capture-then-rescope discipline applies:
+    /// spawned tasks must re-scope it explicitly (see main.rs spawn sites).
+    static CLIENT_TAG: Option<String>;
 }
 
 /// Run `f` with a per-connection UUID scope. All `logger::` calls inside `f`
@@ -66,6 +74,50 @@ pub fn new_conn_id() -> String {
 /// ```
 pub fn current_conn_id() -> Option<String> {
     CONN_ID.try_get().ok().flatten()
+}
+
+/// Run `f` with a client attribution tag scope (`name/id` form). Every
+/// `logger::` call inside `f` carries the tag in its log line's `[client]`
+/// slot. Same spawn caveat as `set_conn_id`: capture with
+/// `current_client_tag()` before `tokio::spawn` and re-scope inside.
+pub async fn set_client_tag<F, R>(tag: &str, f: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    CLIENT_TAG.scope(Some(tag.to_string()), f).await
+}
+
+/// Read the current client tag from the task-local, if set.
+pub fn current_client_tag() -> Option<String> {
+    CLIENT_TAG.try_get().ok().flatten()
+}
+
+/// Re-scope conn_id AND client tag inside a `tokio::spawn`ed task —
+/// task-locals do not propagate into spawned tasks, so the parent captures
+/// both (`current_conn_id` / `current_client_tag`) before the spawn and the
+/// child consumes them here. Handles all four Some/None combinations.
+pub async fn set_conn_scope<F, R>(conn_id: Option<String>, client_tag: Option<String>, f: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    match (conn_id, client_tag) {
+        (Some(id), Some(tag)) => set_client_tag(&tag, set_conn_id(&id, f)).await,
+        (Some(id), None) => set_conn_id(&id, f).await,
+        (None, Some(tag)) => set_client_tag(&tag, f).await,
+        (None, None) => f.await,
+    }
+}
+
+/// Compose the `name/id` client tag. Both parts are expected to be already
+/// validated/sanitized by the caller (see `resolve_client_tag` in main.rs);
+/// this only formats and guards against separator injection.
+pub fn format_client_tag(name: &str, id: &str) -> String {
+    let safe = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c == '/' { '-' } else { c })
+            .collect()
+    };
+    format!("{}/{}", safe(name), safe(id))
 }
 
 /// Log levels
@@ -318,9 +370,10 @@ fn write_record(state: &mut LoggerState, rec: LogRecord) {
     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
     let level_str = format!("{:<5}", rec.level.as_str());
     let conn = rec.conn_id.as_deref().unwrap_or("--------");
+    let client = rec.client.as_deref().unwrap_or("--------");
     let line = format!(
-        "[{}] [{}] [{}] [{}] {}\n",
-        timestamp, conn, level_str, rec.module, rec.message
+        "[{}] [{}] [{}] [{}] [{}] {}\n",
+        timestamp, conn, client, level_str, rec.module, rec.message
     );
 
     // Write to file
@@ -351,6 +404,7 @@ fn enqueue(level: LogLevel, module: &str, message: &str) {
     // None when unset (background tasks, startup/shutdown). Uses
     // try_get to avoid panicking outside a tokio runtime context.
     let conn_id = CONN_ID.try_get().ok().flatten();
+    let client = CLIENT_TAG.try_get().ok().flatten();
 
     if let Some(sender) = SENDER.get() {
         let record = LogRecord {
@@ -358,6 +412,7 @@ fn enqueue(level: LogLevel, module: &str, message: &str) {
             module: module.to_string(),
             message: message.to_string(),
             conn_id,
+            client,
         };
         if sender.try_send(record).is_err() {
             // Channel full or closed — drop and count. Emit stderr only at
@@ -379,11 +434,13 @@ fn enqueue(level: LogLevel, module: &str, message: &str) {
         // Logger not initialized — emit directly to stderr as a fallback.
         let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
         let conn = conn_id.as_deref().unwrap_or("--------");
+        let client = client.as_deref().unwrap_or("--------");
         let _ = writeln!(
             io::stderr(),
-            "[{}] [{}] [{}] [{}] {}",
+            "[{}] [{}] [{}] [{}] [{}] {}",
             timestamp,
             conn,
+            client,
             format_args!("{:<5}", level.as_str()),
             module,
             message
