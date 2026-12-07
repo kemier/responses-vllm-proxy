@@ -411,6 +411,17 @@ pub fn client_attrs() -> Vec<KeyValue> {
         kv("client.name", name),
         kv("client.id", id),
         kv("client.tag", &tag),
+        // Propagation (docs #propagating-attributes): emitter identity on EVERY
+        // span, including the upstream client spans.
+        kv("langfuse.version", env!("CARGO_PKG_VERSION")),
+        kv("langfuse.release", env!("CARGO_PKG_VERSION")),
+        kv(
+            "langfuse.environment",
+            &std::env::var("VLLM_PROXY_ENV").unwrap_or_else(|_| "default".to_string()),
+        ),
+        // Trace Tags column: which client produced this row (same key shape as
+        // the vscode-acp / happier / agent-core emitters use).
+        kv("langfuse.trace.tags", &format!("[\"client:{name}\"]")),
     ]
 }
 
@@ -440,10 +451,261 @@ pub fn sampling_attrs(request: &Value) -> Vec<KeyValue> {
     attrs
 }
 
+/// `langfuse.observation.completion_start_time` = now (UTC ISO). Langfuse's
+/// Time To First Token column = this − span start; stamped on the first
+/// streamed chunk so streaming generation rows get a TTFT value.
+pub fn completion_start_attrs() -> Vec<KeyValue> {
+    let now = chrono::Utc::now();
+    let iso = now.to_rfc3339().replace("+00:00", "Z");
+    vec![kv("langfuse.observation.completion_start_time", &iso)]
+}
+
+/// `gen_ai.tool.definitions` — the tool NAMES offered to the model in this
+/// request (chat/completions `tools[].function.name`, Anthropic/Responses
+/// `tools[].name`). Langfuse's "Available Tools" filters match on this
+/// attribute; without it a session's rows never show up under those filters.
+/// Names only (not full schemas): the filter counts them, schemas would bloat
+/// every span.
+pub fn tool_definitions_attrs(request: &Value) -> Vec<KeyValue> {
+    let mut names: Vec<String> = vec![];
+    let tools = request.get("tools").and_then(|t| t.as_array());
+    if let Some(tools) = tools {
+        for tool in tools {
+            let name = tool
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| tool.get("name"))
+                .and_then(|v| v.as_str());
+            if let Some(name) = name {
+                names.push(name.to_string());
+            }
+        }
+    }
+    if names.is_empty() {
+        return vec![];
+    }
+    names.truncate(64);
+    vec![kv("gen_ai.tool.definitions", &serde_json::to_string(&names).unwrap_or_default())]
+}
+
+/// Usage tokens on the root span → Langfuse `usage_details` (and cost once a
+/// model definition with prices matches). Empty when all zero (nothing to show).
+pub fn usage_attrs(prompt: i64, completion: i64, total: i64) -> Vec<KeyValue> {
+    usage_attrs_with_cache(prompt, completion, total, 0)
+}
+
+/// Same as [usage_attrs] plus the cached-prompt subset, which feeds Langfuse's
+/// Cached Input Tokens / Cached Input Cost filters (`gen_ai.usage.cache_read.
+/// input_tokens` is the semconv attribute their ingestion reads).
+pub fn usage_attrs_with_cache(
+    prompt: i64,
+    completion: i64,
+    total: i64,
+    cached: i64,
+) -> Vec<KeyValue> {
+    if prompt <= 0 && completion <= 0 && total <= 0 {
+        return vec![];
+    }
+    let mut attrs = vec![];
+    if prompt > 0 {
+        attrs.push(kv("gen_ai.usage.input_tokens", &prompt.to_string()));
+    }
+    if completion > 0 {
+        attrs.push(kv("gen_ai.usage.output_tokens", &completion.to_string()));
+    }
+    if total > 0 {
+        attrs.push(kv("gen_ai.usage.total_tokens", &total.to_string()));
+    }
+    if cached > 0 {
+        attrs.push(kv("gen_ai.usage.cache_read.input_tokens", &cached.to_string()));
+    }
+    attrs
+}
+
+/// Parse an SSE `data:` line (or raw JSON) and pull a chat-completions
+/// `usage` object out of it. Returns None when the line carries none.
+pub fn scan_usage_line(line: &str) -> Option<(i64, i64, i64, i64)> {
+    let payload = line.trim().strip_prefix("data:").unwrap_or(line.trim()).trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(payload).ok()?;
+    let usage = parsed.get("usage")?;
+    let get = |key: &str| usage.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+    let (p, c, t) = (get("prompt_tokens"), get("completion_tokens"), get("total_tokens"));
+    let cached = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if p == 0 && c == 0 && t == 0 {
+        return None;
+    }
+    Some((p, c, t, cached))
+}
+
+/// Usage attrs from a buffered non-streaming upstream response body.
+pub fn usage_attrs_from_body(body: &[u8]) -> Vec<KeyValue> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(v) => usage_attrs_from_value(&v),
+        Err(_) => vec![],
+    }
+}
+
+/// Usage attrs from an already-parsed upstream Chat Completions body.
+pub fn usage_attrs_from_value(body: &Value) -> Vec<KeyValue> {
+    let usage = match body.get("usage") {
+        Some(u) => u,
+        None => return vec![],
+    };
+    let get = |key: &str| usage.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+    let cached = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    usage_attrs_with_cache(
+        get("prompt_tokens"),
+        get("completion_tokens"),
+        get("total_tokens"),
+        cached,
+    )
+}
+
 /// Attempt count on the upstream child span (Q52 "attempt count" gap):
 /// how many tries send_upstream_retry used before this response landed.
 pub fn attempt_attrs(attempts: u32) -> Vec<KeyValue> {
     vec![kv("proxy.attempt_count", &format!("{}", attempts))]
+}
+
+/// System prompt of the request, extracted across shapes:
+/// - OpenAI chat: `messages[role=system]`, content as string or content-part array
+/// - Anthropic Messages: top-level `system`, string or `[{type:text,text}]` array
+/// - OpenAI Responses: top-level `instructions`, string or part array
+/// Concatenated with newlines; empty when the request carries none.
+pub fn extract_system_prompt(request: &Value) -> String {
+    let mut chunks: Vec<String> = vec![];
+    // Anthropic Messages: top-level `system`.
+    if let Some(system) = request.get("system") {
+        if let Some(s) = system.as_str() {
+            chunks.push(s.to_string());
+        } else if let Some(parts) = system.as_array() {
+            chunks.push(join_texts(parts));
+        }
+    }
+    // OpenAI Responses: top-level `instructions`.
+    if let Some(instructions) = request.get("instructions") {
+        if let Some(s) = instructions.as_str() {
+            chunks.push(s.to_string());
+        } else if let Some(parts) = instructions.as_array() {
+            chunks.push(join_texts(parts));
+        }
+    }
+    // OpenAI chat: system-role messages.
+    if let Some(messages) = request.get("messages").and_then(|m| m.as_array()) {
+        for msg in messages {
+            if msg.get("role").and_then(|r| r.as_str()) != Some("system") {
+                continue;
+            }
+            if let Some(content) = msg.get("content") {
+                if let Some(s) = content.as_str() {
+                    chunks.push(s.to_string());
+                } else if let Some(parts) = content.as_array() {
+                    chunks.push(join_texts(parts));
+                }
+            }
+        }
+    }
+    chunks.join("\n")
+}
+
+fn text_of_part(part: &Value) -> Option<&str> {
+    part.get("text").and_then(|t| t.as_str()).or_else(|| part.as_str())
+}
+
+fn join_texts(parts: &[Value]) -> String {
+    parts
+        .iter()
+        .filter_map(text_of_part)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Cap for the serialized generation input on a span (chars).
+pub const TRACE_INPUT_CAP: usize = 65_536;
+
+fn capped_attr(key: &str, s: &str) -> Vec<KeyValue> {
+    if s.trim().is_empty() {
+        return vec![];
+    }
+    let total = s.chars().count();
+    let capped: String = s.chars().take(TRACE_INPUT_CAP).collect();
+    let suffix = if total > TRACE_INPUT_CAP { "…[truncated]" } else { "" };
+    vec![kv(key, &(capped + suffix))]
+}
+
+/// `langfuse.observation.input` — the request's chat turns as a normalized
+/// message array (system first when the shape keeps it top-level), so the
+/// Langfuse viewer renders the System / Input panels per generation step.
+///
+/// NOT `gen_ai.system_instructions`: Langfuse v4 ingestion drops that
+/// attribute outright (verified 2026-12-07 — a sibling custom attribute in
+/// the same `add_attrs` call lands in `events_core.metadata_names`, the
+/// semconv one does not). The viewer's System panel derives from the
+/// `role=system` message inside the input array.
+///
+/// Request-side only — the response stream is never touched. Gated by
+/// config `trace-content` in the handlers.
+pub fn observation_input_attrs(request: &Value) -> Vec<KeyValue> {
+    let sys = extract_system_prompt(request);
+    // OpenAI chat already carries the system turn inside `messages`; only the
+    // top-level shapes (Anthropic `system`, Responses `instructions`) need a
+    // synthesized system message, and doing it twice would duplicate the turn.
+    let top_level_system = request.get("system").is_some() || request.get("instructions").is_some();
+    let mut msgs: Vec<Value> = vec![];
+    if top_level_system && !sys.trim().is_empty() {
+        msgs.push(serde_json::json!({"role": "system", "content": sys}));
+    }
+    if let Some(messages) = request.get("messages").and_then(|m| m.as_array()) {
+        msgs.extend(messages.iter().cloned());
+    } else if let Some(input) = request.get("input") {
+        match input {
+            Value::Array(items) => msgs.extend(items.iter().cloned()),
+            other => msgs.push(serde_json::json!({"role": "user", "content": other})),
+        }
+    }
+    if msgs.is_empty() {
+        return vec![];
+    }
+    capped_attr("langfuse.observation.input", &serde_json::to_string(&msgs).unwrap_or_default())
+}
+
+/// `langfuse.observation.output` — the assistant reply of a non-streaming
+/// completion, so the Langfuse viewer shows the Assistant panel per step.
+///
+/// Only wired where the response body is already in memory while the server
+/// span is still alive (the non-streaming `/v1/responses` path). Streaming
+/// passthroughs stay a documented gap: their spans end when the handler
+/// returns (no explicit `end()`; the SDK span drops with its Context), and
+/// tee-ing the hot forwarding path to accumulate text is not worth the risk.
+pub fn observation_output_attrs(text: &str) -> Vec<KeyValue> {
+    capped_attr("langfuse.observation.output", text)
+}
+
+/// First choice message content of an upstream Chat Completions body
+/// (string or content-part array); empty when absent or not an object.
+pub fn chat_completion_content(body: &Value) -> String {
+    let content = body
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|ch| ch.get("message"))
+        .and_then(|m| m.get("content"));
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => join_texts(parts),
+        _ => String::new(),
+    }
 }
 
 /// Estimated input tokens on the root span (Q52 "token counts" gap, partial):
@@ -477,7 +739,17 @@ pub fn config_version() -> String {
 /// resolved one). Every root span gets these so a trace can be pinned to
 /// the config.yaml revision and the client that triggered it.
 pub fn root_span_attrs(operation: &str) -> Vec<KeyValue> {
-    let mut attrs: Vec<KeyValue> = vec![kv("gen_ai.operation.name", operation)];
+    let mut attrs: Vec<KeyValue> = vec![
+        kv("gen_ai.operation.name", operation),
+        // Langfuse queryable identity attrs (docs checklist): emitter version,
+        // release and deployment environment.
+        kv("langfuse.version", env!("CARGO_PKG_VERSION")),
+        kv("langfuse.release", env!("CARGO_PKG_VERSION")),
+        kv(
+            "langfuse.environment",
+            &std::env::var("VLLM_PROXY_ENV").unwrap_or_else(|_| "default".to_string()),
+        ),
+    ];
     let version = config_version();
     if !version.is_empty() {
         attrs.push(kv("proxy.config.version", &version));
@@ -488,7 +760,11 @@ pub fn root_span_attrs(operation: &str) -> Vec<KeyValue> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, langfuse_traces_url, parse_tracing_env};
+    use super::{
+        base64_encode, chat_completion_content, extract_system_prompt, langfuse_traces_url,
+        observation_input_attrs, observation_output_attrs, parse_tracing_env, scan_usage_line,
+        usage_attrs, usage_attrs_from_body, usage_attrs_from_value, usage_attrs_with_cache, TRACE_INPUT_CAP,
+    };
 
     #[test]
     fn base64_matches_the_langfuse_auth_string() {
@@ -535,5 +811,138 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn extract_system_prompt_covers_all_three_request_shapes() {
+        // Anthropic Messages: top-level `system` as string and as block array.
+        let anthropic = serde_json::json!({
+            "model": "claude-x",
+            "system": "You are Acme's support copilot.",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        assert_eq!(
+            extract_system_prompt(&anthropic),
+            "You are Acme's support copilot."
+        );
+        let anthropic_blocks = serde_json::json!({
+            "system": [{"type": "text", "text": "line one"}, {"type": "text", "text": "line two"}],
+        });
+        assert_eq!(extract_system_prompt(&anthropic_blocks), "line one\nline two");
+        // OpenAI chat: system-role message, string and part-array content.
+        let openai = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "sys prompt"},
+                {"role": "user", "content": "hi"},
+            ],
+        });
+        assert_eq!(extract_system_prompt(&openai), "sys prompt");
+        let openai_parts = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+            ],
+        });
+        assert_eq!(extract_system_prompt(&openai_parts), "a\nb");
+        // OpenAI Responses: top-level `instructions`.
+        let responses = serde_json::json!({"instructions": "resp sys"});
+        assert_eq!(extract_system_prompt(&responses), "resp sys");
+        // No system anywhere → empty string.
+        assert_eq!(
+            extract_system_prompt(&serde_json::json!({"messages": [{"role": "user", "content": "hi"}]})),
+            ""
+        );
+        assert_eq!(extract_system_prompt(&serde_json::json!({})), "");
+    }
+
+    #[test]
+    fn observation_input_normalizes_system_to_the_message_array() {
+        // Anthropic: top-level `system` becomes a leading system message.
+        let anthropic = serde_json::json!({
+            "system": "SYS",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let input: serde_json::Value =
+            serde_json::from_str(&observation_input_attrs(&anthropic)[0].value.to_string()).unwrap();
+        assert_eq!(input[0]["role"], "system");
+        assert_eq!(input[0]["content"], "SYS");
+        assert_eq!(input[1]["role"], "user");
+        // OpenAI chat: `messages` already carries the system turn — no
+        // duplicate synthesized one.
+        let openai = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": "hi"},
+            ],
+        });
+        let input: serde_json::Value =
+            serde_json::from_str(&observation_input_attrs(&openai)[0].value.to_string()).unwrap();
+        assert_eq!(input.as_array().unwrap().len(), 2);
+        // No turns at all → no attribute.
+        assert!(observation_input_attrs(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn observation_input_caps_oversized_prompts() {
+        let huge = "x".repeat(TRACE_INPUT_CAP + 1024);
+        let req = serde_json::json!({"system": huge, "messages": [{"role": "user", "content": "hi"}]});
+        let attrs = observation_input_attrs(&req);
+        let s = attrs[0].value.to_string();
+        assert!(s.ends_with("…[truncated]"));
+        assert!(s.chars().count() <= TRACE_INPUT_CAP + "…[truncated]".chars().count());
+    }
+
+    #[test]
+    fn chat_completion_content_covers_string_parts_and_missing() {
+        let string = serde_json::json!({"choices": [{"message": {"content": "hello"}}]});
+        assert_eq!(chat_completion_content(&string), "hello");
+        let parts = serde_json::json!({
+            "choices": [{"message": {"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}}],
+        });
+        assert_eq!(chat_completion_content(&parts), "a\nb");
+        // Missing choices / message / content, and non-object bodies.
+        assert_eq!(chat_completion_content(&serde_json::json!({})), "");
+        assert_eq!(chat_completion_content(&serde_json::json!({"choices": []})), "");
+        assert_eq!(chat_completion_content(&serde_json::json!(null)), "");
+    }
+
+    #[test]
+    fn usage_helpers_cover_zero_stream_and_body_shapes() {
+        // All-zero usage carries nothing (Langfuse would show an empty panel).
+        assert!(usage_attrs(0, 0, 0).is_empty());
+        let attrs = usage_attrs(11, 3, 14);
+        assert_eq!(attrs.len(), 3);
+        // Non-streaming body with usage.
+        let body = serde_json::json!({"usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}});
+        assert_eq!(usage_attrs_from_value(&body).len(), 3);
+        assert!(usage_attrs_from_value(&serde_json::json!({})).is_empty());
+        assert!(usage_attrs_from_body(b"not json").is_empty());
+        // SSE lines: data: prefix, [DONE], and usage-less chunks.
+        // SSE lines: data: prefix, [DONE], and usage-less chunks.
+        assert_eq!(
+            scan_usage_line(r#"data: {"usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}}"#),
+            Some((5, 1, 6, 0)),
+        );
+        // cached subset feeds Langfuse's Cached Input Tokens/Cost filters.
+        assert_eq!(
+            scan_usage_line(r#"data: {"usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6, "prompt_tokens_details": {"cached_tokens": 3}}}"#),
+            Some((5, 1, 6, 3)),
+        );
+        let cached_attrs = usage_attrs_with_cache(10, 2, 12, 4);
+        assert_eq!(cached_attrs.len(), 4);
+        assert_eq!(scan_usage_line("data: [DONE]"), None);
+        assert_eq!(scan_usage_line(r#"data: {"choices": []}"#), None);
+        assert_eq!(scan_usage_line("data: [DONE]"), None);
+        assert_eq!(scan_usage_line(r#"data: {"choices": []}"#), None);
+    }
+
+    #[test]
+    fn observation_output_skips_empty_and_caps_long_replies() {
+        assert!(observation_output_attrs("").is_empty());
+        assert!(observation_output_attrs("   ").is_empty());
+        let huge = "x".repeat(TRACE_INPUT_CAP + 1024);
+        let attrs = observation_output_attrs(&huge);
+        let s = attrs[0].value.to_string();
+        assert!(s.ends_with("…[truncated]"));
+        assert!(s.chars().count() <= TRACE_INPUT_CAP + "…[truncated]".chars().count());
     }
 }

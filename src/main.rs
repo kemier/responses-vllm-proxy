@@ -1434,6 +1434,13 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
         ],
     );
     otel::add_attrs(&cx, otel::sampling_attrs(&request_json));
+    // Chat turns (system included) → langfuse.observation.input on the
+    // GENERATION span: the Langfuse viewer renders the System/Input panels
+    // per LLM step. Request-side only; gated by config `trace-content`
+    // (default true).
+    if state.cfg.trace_content {
+        otel::add_attrs(&cx, otel::observation_input_attrs(&request_json));
+    }
 
     // Per-model concurrency throttle — hold spot for the whole upstream call.
     let _permit = match throttle_model(&state, &backend_model).await {
@@ -1450,9 +1457,22 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
         .unwrap_or(true);
 
     // Translate request
+    otel::add_attrs(&cx, otel::tool_definitions_attrs(&request_json));
     let mut cc_payload =
         translate_request::responses_to_chat_completions(&backend_model, &request_json, is_stream);
     cc_payload = translate_request::inject_thinking(cc_payload, &backend_model);
+    // stream_options include_usage so the upstream reports tokens in the final
+    // SSE chunk (per-provider opt-in; see handle_chat_completions).
+    if is_stream
+        && state
+            .cfg
+            .openai_compatibility
+            .get(state.cfg.upstream_for(&backend_model).provider_idx)
+            .map(|prov| prov.stream_usage)
+            .unwrap_or(false)
+    {
+        cc_payload["stream_options"] = json!({"include_usage": true});
+    }
     apply_configured_logit_bias(&mut cc_payload, &state.cfg, &backend_model);
 
     logger::debug("responses", &format!(
@@ -1827,8 +1847,22 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
             }
         };
 
+        // Usage → span for Langfuse cost (non-streaming body is in memory).
+        otel::add_attrs(&cx, otel::usage_attrs_from_value(&full_body));
+
         let response =
             translate_response::chat_completion_to_response(&full_body, Some(&request_json));
+
+        // Assistant panel (Langfuse): this is the only route where the response
+        // body is already in memory while the server span is still alive — the
+        // streaming passthroughs forward chunks and their spans end at handler
+        // return, so they stay a documented output gap (see otel.rs).
+        if state.cfg.trace_content {
+            otel::add_attrs(
+                &cx,
+                otel::observation_output_attrs(&otel::chat_completion_content(&full_body)),
+            );
+        }
 
         Json(response).into_response()
     }
@@ -2874,6 +2908,12 @@ pub async fn handle_chat_completions(
         ],
     );
     otel::add_attrs(&cx, otel::sampling_attrs(&request_json));
+    // Generation input (system included) → `langfuse.observation.input`, so
+    // the Langfuse viewer renders the System/Input panels per LLM step.
+    // Request-side only; gated by config `trace-content` (default true).
+    if state.cfg.trace_content {
+        otel::add_attrs(&cx, otel::observation_input_attrs(&request_json));
+    }
 
     // Per-model concurrency throttle — hold spot for the whole upstream call.
     let _permit = match throttle_model(&state, &backend_model).await {
@@ -3001,6 +3041,23 @@ pub async fn handle_chat_completions(
 
     let upstream = state.cfg.upstream_for(&backend_model);
     let base_url = upstream.base_url;
+    // Tool names offered in this request → Langfuse "Available Tools" filters.
+    otel::add_attrs(&cx, otel::tool_definitions_attrs(&request_json));
+
+    // stream_options include_usage: vLLM/Ollama report tokens in the final
+    // SSE chunk only when asked; the span then carries usage for Langfuse cost.
+    // Per-provider opt-in (strict backends reject unknown request fields).
+    if request_json.get("stream").and_then(|v| v.as_bool()) == Some(true)
+        && state
+            .cfg
+            .openai_compatibility
+            .get(upstream.provider_idx)
+            .map(|prov| prov.stream_usage)
+            .unwrap_or(false)
+    {
+        request_json["stream_options"] = json!({"include_usage": true});
+    }
+
     let url = format!("{}/chat/completions", base_url);
 
     logger::info(
@@ -3287,10 +3344,13 @@ pub async fn handle_chat_completions(
 
                 let conn_id = logger::current_conn_id();
                 let client_tag = logger::current_client_tag();
+                let otel_cx = cx.clone();
                 tokio::spawn(async move {
                     let inner = async {
                         let mut stream = stream;
                         let mut buffer = String::new();
+                        // First streamed chunk → completion_start_time (TTFT).
+                        let mut ttft_stamped = false;
                         let mut read_pos: usize = 0;
                         let mut sse_keepalive = tokio::time::interval(Duration::from_secs(15));
                         sse_keepalive.tick().await; // consume immediate first tick
@@ -3327,6 +3387,21 @@ pub async fn handle_chat_completions(
                                                let pos = read_pos + rel_pos;
                                                let line = &buffer[read_pos..pos];
                                                read_pos = pos + 1;
+                                               // Usage chunk (injected stream_options) →
+                                               // span carries tokens for Langfuse cost.
+                                               if let Some(u) = otel::scan_usage_line(line) {
+                                                   otel::add_attrs(
+                                                       &otel_cx,
+                                                       otel::usage_attrs_with_cache(u.0, u.1, u.2, u.3),
+                                                   );
+                                               }
+                                                       if !ttft_stamped
+                                                           && line.starts_with("data:")
+                                                           && !line.contains("[DONE]")
+                                                       {
+                                                           ttft_stamped = true;
+                                                           otel::add_attrs(&otel_cx, otel::completion_start_attrs());
+                                                       }
                                                // Check for in-stream upstream errors BEFORE
                                                // forwarding the line. This mirrors the
                                                // /v1/responses path's extract_upstream_error
@@ -3515,6 +3590,7 @@ pub async fn handle_chat_completions(
                 // Non-streaming: if thinking was enabled, GLM-5.2 may return
                 // content in `reasoning` field with empty `content`. Move it.
                 let body_bytes = r.bytes().await.unwrap_or_default();
+                otel::add_attrs(&cx, otel::usage_attrs_from_body(&body_bytes));
                 // Track whether ANY choice had only reasoning promoted to
                 // content (i.e. no real answer text ever, no tool call) so a
                 // thinking-only response returns 502 instead of a "successful"
@@ -3606,10 +3682,16 @@ pub async fn handle_chat_completions(
 /// verbatim — only the `model` alias is resolved to its backend id, matching
 /// `handle_chat_completions`.
 pub async fn handle_embeddings(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    // OTel: embedding calls were invisible before — no span on this route.
+    // EMBEDDING type (explicit, so the column does not depend on the inference
+    // chain) + model pair + usage below; request/response content stays off
+    // the span (same privacy posture as the chat routes' trace_content gate).
+    let cx = otel::server_span("POST /v1/embeddings", otel::root_span_attrs("embeddings"));
     let mut request_json: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             logger::error("embeddings", &format!("Invalid JSON: {}", e));
+            otel::mark_error(&cx, &format!("Invalid JSON: {}", e));
             return (StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)).into_response();
         }
     };
@@ -3623,6 +3705,14 @@ pub async fn handle_embeddings(State(state): State<AppState>, body: axum::body::
     // Resolve alias → backend model id (e.g. "bge-m3" → "BAAI/bge-m3/...").
     let backend_model = state.cfg.resolve_model(&model_alias);
     request_json["model"] = json!(backend_model);
+    otel::add_attrs(
+        &cx,
+        vec![
+            otel::kv("langfuse.observation.type", "embedding"),
+            otel::kv("gen_ai.request.model", &model_alias),
+            otel::kv("gen_ai.response.model", &backend_model),
+        ],
+    );
 
     let upstream = state.cfg.upstream_for(&backend_model);
     let base_url = upstream.base_url;
@@ -3651,6 +3741,22 @@ pub async fn handle_embeddings(State(state): State<AppState>, body: axum::body::
             // Embedding responses are small JSON blobs — never streamed. Forward
             // the body verbatim (no reasoning/content rewrite needed).
             let body_bytes = r.bytes().await.unwrap_or_default();
+            // Usage → token counts / cost on the EMBEDDING row (Langfuse maps
+            // gen_ai.usage.* into usage_details for this type).
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&body_bytes) {
+                let mut usage_attrs = vec![];
+                for (json_key, attr) in [
+                    ("prompt_tokens", "gen_ai.usage.input_tokens"),
+                    ("total_tokens", "gen_ai.usage.total_tokens"),
+                ] {
+                    if let Some(n) = parsed.get("usage").and_then(|u| u.get(json_key)).and_then(|v| v.as_u64()) {
+                        usage_attrs.push(otel::kv(attr, &n.to_string()));
+                    }
+                }
+                if !usage_attrs.is_empty() {
+                    otel::add_attrs(&cx, usage_attrs);
+                }
+            }
             let mut response = Response::builder().status(status);
             for (k, v) in &headers {
                 if k != "content-encoding" && k != "transfer-encoding" {
@@ -3661,6 +3767,7 @@ pub async fn handle_embeddings(State(state): State<AppState>, body: axum::body::
         }
         Err(e) => {
             logger::error("embeddings", &format!("Upstream error: {}", e));
+            otel::mark_error(&cx, &format!("Upstream error: {}", e));
             (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response()
         }
     }
@@ -3956,6 +4063,14 @@ pub async fn handle_messages(State(state): State<AppState>, body: axum::body::By
         ],
     );
     otel::add_attrs(&cx, otel::sampling_attrs(&request_json));
+    otel::add_attrs(&cx, otel::tool_definitions_attrs(&request_json));
+    // Chat turns (system included) → langfuse.observation.input on the
+    // GENERATION span: the Langfuse viewer renders the System/Input panels
+    // per LLM step. Request-side only; gated by config `trace-content`
+    // (default true).
+    if state.cfg.trace_content {
+        otel::add_attrs(&cx, otel::observation_input_attrs(&request_json));
+    }
 
     // Per-model concurrency throttle — hold spot for the whole upstream call.
     let _permit = match throttle_model(&state, &backend_model).await {
@@ -4441,6 +4556,7 @@ async fn continue_messages(
                 let model_for_translator = backend_model.clone();
                 let conn_id = logger::current_conn_id();
                 let client_tag = logger::current_client_tag();
+                let otel_cx = cx.clone();
                 tokio::spawn(async move {
                     let inner = async {
                         let mut translator = translate_anthropic::AnthropicStreamTranslator::new(
@@ -4448,6 +4564,8 @@ async fn continue_messages(
                         );
                         let mut stream = stream;
                         let mut buffer = String::new();
+                        // First streamed chunk → completion_start_time (TTFT).
+                        let mut ttft_stamped = false;
                         let mut read_pos: usize = 0;
                         let mut sse_keepalive = tokio::time::interval(Duration::from_secs(15));
                         sse_keepalive.tick().await;
@@ -4466,6 +4584,21 @@ async fn continue_messages(
                                                 let pos = read_pos + rel_pos;
                                                 let line = &buffer[read_pos..pos];
                                                 read_pos = pos + 1;
+                                                // Usage chunk (injected stream_options) →
+                                                // span carries tokens for Langfuse cost.
+                                                if let Some(u) = otel::scan_usage_line(line) {
+                                                    otel::add_attrs(
+                                                        &otel_cx,
+                                                        otel::usage_attrs_with_cache(u.0, u.1, u.2, u.3),
+                                                    );
+                                                }
+                                                        if !ttft_stamped
+                                                            && line.starts_with("data:")
+                                                            && !line.contains("[DONE]")
+                                                        {
+                                                            ttft_stamped = true;
+                                                            otel::add_attrs(&otel_cx, otel::completion_start_attrs());
+                                                        }
                                                 // Once an error is seen, stop
                                                 // translating. The backend still
                                                 // sends `data: [DONE]` afterwards,
@@ -4656,6 +4789,7 @@ async fn continue_messages(
             } else {
                 let body_bytes = r.bytes().await.unwrap_or_default();
                 let cc_response: Value = serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
+                otel::add_attrs(&cx, otel::usage_attrs_from_value(&cc_response));
                 // Same trap as the streaming branch: the backend can return
                 // HTTP 200 with an error object instead of `choices`. Translating
                 // it would yield an empty assistant message, so report the error.

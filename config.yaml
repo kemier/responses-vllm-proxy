@@ -32,11 +32,16 @@ max-concurrent-per-model: 3
 # the GPU gate. This is the working "limit subagents to 1" at CLI 2.1.204,
 # where MAX_CONCURRENT_SUBAGENTS doesn't exist.
 model-concurrency:
-    "qwen4-35b-a3b-ud-q4_k_xl": 1
+    # 2026-12-06: 2 -> 3. With persona runs plus an interactive session on 2
+    # slots the session queued behind background work (user waited). 3 slots
+    # share GPU decode instead; A3B MoE on the 4080 has headroom.
+    "qwen4-35b-a3b-ud-q4_k_xl": 3
     "qwen3.8-4b-distill": 1
-    "qwen3.8-4b-distill-nothink": 1
-    "qwen3:30b-a3b": 1
-    "qwen3.6:35b": 1
+    # 2026-12-06: 1 -> 3. Skill extraction runs ~1 req/min on this model and
+    # serialized behind L1 extraction (observed 23.5s slot waits). A 3.4GB 4B
+    # with 32GB Mac RAM handles 3 concurrent sequences; OLLAMA_NUM_PARALLEL=3
+    # in the Ollama launchd plist matches (else Ollama serializes internally).
+    "qwen3.8-4b-distill-nothink": 3
     "qwen2.5:7b": 1
     # gpu-1050 runs llama.cpp on a 4-core i5-7300HQ with no GPU headroom to
     # spare (see the gpu1050 backend note above). Same reasoning as the Mac
@@ -89,6 +94,10 @@ openai-compatibility:
       prefix: "default"
       base-url: "http://192.168.124.14:8080/v1"
       api-key-env: "STRATA_UBUNTU_KEY"
+      # vLLM reports token usage in the final SSE chunk only when asked; the
+      # proxy injects stream_options.include_usage and puts the tokens on the
+      # span so Langfuse can compute cost (needs a custom model definition).
+      stream-usage: true
       # 2026-12-05: Ubuntu Strata now serves Qwen4-35B-A3B UD-Q4_K_XL
       # (1M context, vision on). deepseek-v4.1-flash still maps here for
       # older clients; the old coder alias was removed from the catalog.
@@ -115,9 +124,25 @@ openai-compatibility:
             context_length: 1048576
             tags: [coding, reasoning, vision]
             input_modalities: [text, image]
+          # 2026-12-07: "strata-proxy" is the acpEndpoints id in
+          # ~/.claude/settings.json that VS Code ACP sessions use (the Mac
+          # :8317 front door). It was missing here, so it resolved as unknown
+          # => text-only, and every image in a strata-proxy session was blocked
+          # on the serial vision-captioner round trip (measured +7-8 s per
+          # cache-missed image, 2026-12-07 13:12/13:35) even though Strata
+          # itself serves qwen4-35b-a3b with input_modalities [text, image]
+          # and accepts any model name. Same fix pattern as strata-ubuntu.
+          - name: qwen4-35b-a3b-ud-q4_k_xl
+            alias: strata-proxy
+            context_length: 1048576
+            tags: [coding, reasoning, vision]
+            input_modalities: [text, image]
     - name: "mac"
       prefix: "mac"
       base-url: "http://127.0.0.1:11434/v1"
+      # Ollama's OpenAI-compat endpoint honors stream_options.include_usage
+      # (verified 2026-12-07: usage chunk present in the stream).
+      stream-usage: true
       models:
           - name: qwen3.8-4b-distill
             alias: qwen38-4b
@@ -142,19 +167,11 @@ openai-compatibility:
             alias: qwen25-7b
             context_length: 32768
             tags: [fast]
-          - name: "qwen3:30b-a3b"
-            alias: qwen30b-a3b
-            context_length: 32768
-            tags: [fast, moe]
-          - name: "qwen3.6:35b"
-            alias: qwen36-35b
-            context_length: 32768
-            tags: [fast, moe]
-            # `ollama show qwen3.6:35b` reports a clip Projector, and a direct
-            # /v1/chat/completions call with an image_url part is accepted — so
-            # this model really does take images. Without the declaration the
-            # proxy strips every image block (unknown => text-only).
-            input_modalities: [text, image]
+          # 2026-12-06: qwen3:30b-a3b catalog entry removed with the weights
+          # (18 GB reclaimed; dropped from the ACP picker too).
+          # 2026-12-06: qwen3.6:35b catalog entry removed with the weights
+          # (22 GB reclaimed). Haiku-class calls moved to mac/qwen38-4b-nothink;
+          # vision captioning moved to strata (vision-model below).
           # Ollama embedding model. Undeclared slugs fall through to the default
           # Ubuntu vLLM upstream, so /v1/embeddings must name this alias.
           - name: "bge-m3:latest"
@@ -217,4 +234,6 @@ openai-compatibility:
 # Fallback captioner only for text-only backends. Ubuntu Qwen4 declares
 # input_modalities [text, image], so images go straight to Strata; this
 # remains for any remaining text-only alias that somehow receives an image.
-vision-model: qwen36-35b
+# 2026-12-06: was qwen36-35b (weights deleted, 22 GB reclaimed); strata
+# declares vision natively and makes a fine captioner for text-only aliases.
+vision-model: strata-ubuntu

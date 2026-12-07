@@ -27,6 +27,13 @@ pub struct Config {
     pub model_concurrency: HashMap<String, usize>,
     #[serde(default)]
     pub openai_compatibility: Vec<OpenAICompatProvider>,
+    /// Attach `langfuse.observation.input` (the request's chat turns, system
+    /// included) to the GENERATION spans so the Langfuse viewer shows the
+    /// System / Input panels per LLM step. Request-side only — response
+    /// streams are never touched. `false` keeps prompt content out of
+    /// Langfuse entirely (the pre-2026-12-07 behaviour).
+    #[serde(default = "default_true")]
+    pub trace_content: bool,
     /// Retry budget for TRANSPORT-level upstream failures (reqwest never got
     /// response headers — connection dropped, DNS/TLS/socket blip), applied by
     /// send_upstream in main.rs. NOT for HTTP statuses: a 4xx/5xx from the
@@ -129,6 +136,12 @@ pub struct OpenAICompatProvider {
     /// map.
     #[serde(default)]
     pub logit_bias: Option<HashMap<String, f64>>,
+    /// Inject `stream_options: {"include_usage": true}` into streaming
+    /// upstream requests so vLLM/Ollama report token usage in the final SSE
+    /// chunk (the proxy then puts it on the span for Langfuse cost). Opt-in
+    /// per provider: strict backends reject unknown request fields.
+    #[serde(default)]
+    pub stream_usage: bool,
     pub models: Vec<OpenAICompatModel>,
 }
 
