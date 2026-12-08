@@ -1620,10 +1620,13 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
         let client_tag = logger::current_client_tag();
 
         // Spawn the upstream reader task
+        let otel_cx = cx.clone();
         tokio::spawn(async move {
             let inner = async move {
                 let mut stream = byte_stream;
                 let mut buffer = String::new();
+                        // First streamed chunk → completion_start_time (TTFT).
+                        let mut ttft_stamped = false;
                 // Read cursor: bytes before this offset have already been
                 // processed. Instead of drain(..pos+1) which shifts all
                 // remaining bytes left (O(n²) for n lines), we advance the
@@ -1652,6 +1655,13 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
                                           if buffer[read_pos..pos].trim() == "data: [DONE]" {
                                               read_pos = pos + 1;
                                               continue;
+                                          }
+                                          if !ttft_stamped
+                                              && buffer[read_pos..pos].trim_start().starts_with("data:")
+                                              && buffer[read_pos..pos].trim() != "data: [DONE]"
+                                          {
+                                              ttft_stamped = true;
+                                              otel::add_attrs(&otel_cx, otel::completion_start_attrs());
                                           }
                                           let events = translator.process_line(&buffer[read_pos..pos]);
                                           read_pos = pos + 1;
@@ -3073,6 +3083,26 @@ pub async fn handle_chat_completions(
     // thinking. Streaming stays on the passthrough path (native translation is
     // out of scope, same as the gateway's fetch wrapper).
     let ollama_native = base_url.contains(":11434");
+    // Ollama's OpenAI-compat endpoint rejects messages whose `content` is
+    // null or absent — its Go handler prints the nil type: HTTP 400
+    // "invalid message content type: <nil>". Streaming calls passthrough to
+    // that endpoint (the native /api/chat round-trip below is non-streaming
+    // only), and clients (e.g. Cursor's agent-cli) replay assistant/tool
+    // history with content:null. Normalize null/missing → "" so the
+    // passthrough always sees a string. /api/chat tolerates null already,
+    // and "" is equally valid there, so normalizing for both is safe.
+    if ollama_native {
+        if let Some(msgs) = request_json
+            .get_mut("messages")
+            .and_then(|m| m.as_array_mut())
+        {
+            for m in msgs.iter_mut() {
+                if !matches!(m.get("content"), Some(v) if !v.is_null()) {
+                    m["content"] = json!("");
+                }
+            }
+        }
+    }
     let nonstream = !request_json
         .get("stream")
         .and_then(|v| v.as_bool())
