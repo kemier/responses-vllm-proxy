@@ -152,6 +152,16 @@ openai-compatibility:
             alias: qwen38-4b-nothink
             context_length: 32768
             tags: [fast]
+          # 2026-12-08: agent-core local model. qwen3:14b (9.3 GB) is the
+          # strongest tool-calling fit inside the 32 GB Mac budget; the 4b
+          # distill was too weak for agent-loop evals, 30b-a3b (18 GB
+          # resident) starves the desktop again. Served through the mac
+          # provider so agent-core spans stay in Langfuse like every other
+          # client: AGENT_CORE_OPENAI_MODEL=mac/qwen3-14b.
+          - name: qwen3:14b
+            alias: qwen3-14b
+            context_length: 40960
+            tags: [coding]
           # Claude Code auto mode probes `claude-sonnet-5` on the same base URL
           # as the coding model. Serve that id from the Mac model so the probe
           # does not fall through to Ubuntu and time out.
