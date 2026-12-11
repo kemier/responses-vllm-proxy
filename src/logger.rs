@@ -712,7 +712,10 @@ mod tests {
         rec.conn_id = None;
         rec.client = None;
         let line = format_line(&rec, "T");
-        assert_eq!(line, "[T] [--------] [--------] [info ] [upstream] chat -> qwen3.8 (200)\n");
+        assert_eq!(
+            line,
+            "[T] [--------] [--------] [info ] [upstream] chat -> qwen3.8 (200)\n"
+        );
     }
 
     // With no provider installed the global tracer is NoOp, so there is no

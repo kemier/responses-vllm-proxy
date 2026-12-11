@@ -111,8 +111,9 @@ async fn post(state: AppState, uri: &str, body: Value) -> (StatusCode, String) {
     // Each route is registered individually so the handler under test is the
     // only one mounted; the request URI matches the route.
     let app = match uri {
-        "/v1/chat/completions" => axum::Router::new()
-            .route("/v1/chat/completions", post(handle_chat_completions)),
+        "/v1/chat/completions" => {
+            axum::Router::new().route("/v1/chat/completions", post(handle_chat_completions))
+        }
         "/v1/messages" => axum::Router::new().route("/v1/messages", post(handle_messages)),
         "/v1/responses" => axum::Router::new().route("/v1/responses", post(handle_responses)),
         "/v1/embeddings" => axum::Router::new().route("/v1/embeddings", post(handle_embeddings)),
@@ -192,8 +193,17 @@ async fn responses_rejects_unknown_model_with_404() {
 #[tokio::test]
 async fn embeddings_rejects_unknown_model_with_404() {
     let state = build_state().await;
-    let (status, _body) = post(state, "/v1/embeddings", json!({"model": "no-such-model", "input": "hi"})).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown model must 404 on /v1/embeddings");
+    let (status, _body) = post(
+        state,
+        "/v1/embeddings",
+        json!({"model": "no-such-model", "input": "hi"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown model must 404 on /v1/embeddings"
+    );
 }
 
 #[tokio::test]
