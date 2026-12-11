@@ -1686,7 +1686,11 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
 
         // Spawn the upstream reader task
         let otel_cx = cx.clone();
+        let otel_up_cx = up_cx.clone();
         tokio::spawn(async move {
+            // Held for the whole stream: the span ends when the last handle drops,
+            // so `chat <backend>` covers decode, not just TTFB.
+            let _up_cx = otel_up_cx;
             let inner = async move {
                 let mut stream = byte_stream;
                 let mut buffer = String::new();
@@ -3489,7 +3493,11 @@ pub async fn handle_chat_completions(
                 let conn_id = logger::current_conn_id();
                 let client_tag = logger::current_client_tag();
                 let otel_cx = cx.clone();
+                let otel_up_cx = up_cx.clone();
                 tokio::spawn(async move {
+                    // Held for the whole stream: the span ends when the last handle drops,
+                    // so `chat <backend>` covers decode, not just TTFB.
+                    let _up_cx = otel_up_cx;
                     let inner = async {
                         let mut stream = stream;
                         let mut buffer = String::new();
@@ -4721,7 +4729,11 @@ async fn continue_messages(
                 let conn_id = logger::current_conn_id();
                 let client_tag = logger::current_client_tag();
                 let otel_cx = cx.clone();
+                let otel_up_cx = up_cx.clone();
                 tokio::spawn(async move {
+                    // Held for the whole stream: the span ends when the last handle drops,
+                    // so `chat <backend>` covers decode, not just TTFB.
+                    let _up_cx = otel_up_cx;
                     let inner = async {
                         let mut translator = translate_anthropic::AnthropicStreamTranslator::new(
                             &model_for_translator,
