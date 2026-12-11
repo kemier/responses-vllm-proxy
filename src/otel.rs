@@ -73,23 +73,39 @@ pub fn current_traceparent() -> Option<String> {
     TRACE_PARENT.try_get().ok().flatten()
 }
 
-/// The trace id of the span the current task is running under, as 32
-/// lowercase hex characters — the form the OTLP/UI side uses, so a log line
-/// can be pasted straight into Jaeger/Tempo/Langfuse.
+/// The trace id this request belongs to, as 32 lowercase hex characters — the
+/// form the OTLP/UI side uses, so a log line can be pasted straight into
+/// Jaeger/Tempo/Langfuse.
 ///
-/// `None` when there is no active span (background tasks before any span
-/// starts) *and* when tracing is off: with no tracer provider installed the
-/// global tracer is NoOp and `SpanContext::is_valid()` is false, so a
-/// half-configured proxy never prints `00000000000000000000000000000000`
-/// into every line. Callers append the field only when it is `Some`, which
-/// keeps log lines byte-identical to before for untraced requests.
+/// Two sources, in order:
+///
+/// 1. the span active on the current task (`Context::current()`), when some
+///    caller attached one;
+/// 2. the inbound W3C `traceparent` captured by `conn_id_middleware`.
+///
+/// Source 2 is what makes this work at all today: this module threads span
+/// contexts *explicitly* (`child_span(parent, ..)` returns the child context
+/// and handlers carry it), and an explicitly threaded context is never
+/// attached to the task — so `Context::current()` is empty for exactly the
+/// requests we care about. Measured on the mock-backed e2e: the request was
+/// traced and the span tree in Langfuse was correct, yet every log line had no
+/// trace field, because the lookup only asked the ambient context.
+///
+/// `None` when neither is available (background tasks, health checks, or a
+/// client that sent no traceparent while tracing is off).
 pub fn current_trace_id() -> Option<String> {
-    let cx = Context::current();
-    let span_context = cx.span().span_context().clone();
-    if !span_context.is_valid() {
-        return None;
+    let span_context = Context::current().span().span_context().clone();
+    if span_context.is_valid() {
+        return Some(span_context.trace_id().to_string());
     }
-    Some(span_context.trace_id().to_string())
+    // `00-<32 hex>-<16 hex>-<2 hex>`; the trace id is field 1.
+    let inbound = TRACE_PARENT.try_get().ok().flatten()?;
+    let trace_id = inbound.split('-').nth(1)?;
+    if trace_id.len() == 32 && trace_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trace_id.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 const TRACING_KEYS: &[&str] = &[
