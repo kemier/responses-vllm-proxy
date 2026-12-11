@@ -51,6 +51,11 @@ use tokio::task_local;
 task_local! {
     static TRACE_PARENT: Option<String>;
     static TRACE_STATE: Option<String>;
+    /// Logical conversation this request belongs to, from the inbound
+    /// `x-session-id`. Separate from the connection id on purpose: one
+    /// conversation spans many connections, and one connection can carry
+    /// several (codex reuses a socket, the CLI opens one per turn).
+    static SESSION_ID: Option<String>;
 }
 
 /// Run `f` with an inbound trace-context scope. `None` values start fresh
@@ -65,6 +70,20 @@ where
             TRACE_STATE.scope(tracestate.map(|s| s.to_string()), f),
         )
         .await
+}
+
+/// Run `f` with the inbound logical session id in scope.
+pub async fn set_session_id<F, R>(session_id: Option<&str>, f: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    SESSION_ID.scope(session_id.map(|s| s.to_string()), f).await
+}
+
+/// The ambient inbound session id, if the current task is inside a
+/// `set_session_id` scope.
+pub fn current_session_id() -> Option<String> {
+    SESSION_ID.try_get().ok().flatten()
 }
 
 /// The ambient inbound `traceparent`, if the current task is inside a
@@ -411,12 +430,21 @@ pub fn root_span(name: &str, kind: SpanKind, attrs: Vec<KeyValue>) -> Context {
 /// grandchildren inherit the tree link (start_with_context is the explicit
 /// parent threading — the OTel equivalent of this repo's conn_id capture-
 /// then-reattach discipline in logger.rs).
+///
+/// Every child gets the ambient request attributes (emitter identity, client
+/// tag, session id) prepended. Attributes are per-span in OTel and Langfuse
+/// does not inherit them from the parent observation, so a child without
+/// `langfuse.session.id` shows up as session-less even when its parent has
+/// one — which is exactly what happened to the upstream `chat <backend>`
+/// span. Prepended rather than appended so callers can still override.
 pub fn child_span(parent: &Context, name: &str, kind: SpanKind, attrs: Vec<KeyValue>) -> Context {
+    let mut all = ambient_attrs();
+    all.extend(attrs);
     let tracer = global::tracer("vllm-proxy");
     let span = tracer
         .span_builder(name.to_string())
         .with_kind(kind)
-        .with_attributes(attrs)
+        .with_attributes(all)
         .start_with_context(&tracer, parent);
     parent.with_span(span)
 }
@@ -453,6 +481,22 @@ pub fn server_span(name: &str, attrs: Vec<KeyValue>) -> Context {
         );
     }
     root_span(name, SpanKind::Server, attrs)
+}
+
+/// Attributes every span of a request should carry, whatever its kind:
+/// emitter identity (`client_attrs`) plus the logical session.
+///
+/// `langfuse.session.id` is here, not only on the root span, because Langfuse
+/// resolves the session per observation — a child span does not inherit its
+/// parent's. Without it a conversation splits in the Sessions view: the
+/// caller's spans under its session, this proxy's spans under none (measured
+/// 2026-12-11, 43 turns, both the server and upstream spans affected).
+fn ambient_attrs() -> Vec<KeyValue> {
+    let mut attrs = client_attrs();
+    if let Some(session_id) = current_session_id() {
+        attrs.extend(session_attrs(&session_id));
+    }
+    attrs
 }
 
 /// Client attribution attrs from the ambient `CLIENT_TAG` task-local
@@ -858,7 +902,7 @@ pub fn root_span_attrs(operation: &str) -> Vec<KeyValue> {
     if !version.is_empty() {
         attrs.push(kv("proxy.config.version", &version));
     }
-    attrs.extend(client_attrs());
+    attrs.extend(ambient_attrs());
     attrs
 }
 
@@ -867,9 +911,22 @@ mod tests {
     use super::{
         base64_encode, chat_completion_content, extract_system_prompt, langfuse_traces_url,
         observation_input_attrs, observation_output_attrs, parse_tracing_env, scan_usage_line,
-        session_attrs, upstream_chat_attrs, usage_attrs, usage_attrs_from_body,
+        session_attrs, set_session_id, upstream_chat_attrs, usage_attrs, usage_attrs_from_body,
         usage_attrs_from_value, usage_attrs_with_cache, TRACE_INPUT_CAP,
     };
+
+    // The inbound `x-session-id` must reach the span, otherwise a conversation
+    // is split in the Langfuse Sessions view: the caller's spans under its
+    // session, this proxy's spans under none (measured 2026-12-11, 43 turns).
+    #[tokio::test]
+    async fn the_inbound_session_id_scopes_the_task() {
+        set_session_id(Some("t-session"), async {
+            assert_eq!(super::current_session_id().as_deref(), Some("t-session"));
+        })
+        .await;
+        // Scope ended: the next request must not inherit it.
+        assert_eq!(super::current_session_id(), None);
+    }
 
     #[test]
     fn helper_attrs_carry_the_explicit_langfuse_type_and_session() {

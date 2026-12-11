@@ -1243,6 +1243,16 @@ fn resolve_client_tag(headers: &axum::http::HeaderMap, conn_id: &str) -> String 
 
 /// Extract the inbound W3C trace context headers, sanitized for length.
 /// Malformed/oversized values are dropped (the span starts a fresh trace).
+/// The caller's logical session id, from the `x-session-id` header that
+/// agent-core's model adapters send. Sanitized like the attribution headers so
+/// a malformed value cannot inject separators into a span attribute.
+fn inbound_session_id(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| sanitize_header_value(v, 128))
+}
+
 fn inbound_trace_context(headers: &axum::http::HeaderMap) -> (Option<String>, Option<String>) {
     let tp = headers
         .get("traceparent")
@@ -1304,12 +1314,16 @@ async fn conn_id_middleware(
         );
     }
     let (traceparent, tracestate) = inbound_trace_context(request.headers());
+    let session_id = inbound_session_id(request.headers());
     otel::set_trace_context(
         traceparent.as_deref(),
         tracestate.as_deref(),
-        logger::set_client_tag(
-            &client_tag,
-            logger::set_conn_id(&conn_id, next.run(request)),
+        otel::set_session_id(
+            session_id.as_deref(),
+            logger::set_client_tag(
+                &client_tag,
+                logger::set_conn_id(&conn_id, next.run(request)),
+            ),
         ),
     )
     .await
@@ -1479,7 +1493,10 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
     // Strict routing: reject an undeclared model instead of silently
     // forwarding to the default (strata) provider.
     if !state.cfg.is_model_routable(&model_alias) {
-        logger::warn("responses", &format!("Strict routing: rejecting unknown model '{}'", model_alias));
+        logger::warn(
+            "responses",
+            &format!("Strict routing: rejecting unknown model '{}'", model_alias),
+        );
         otel::mark_error(&cx, "unknown model (404)");
         return unknown_model_openai(&model_alias);
     }
@@ -1968,17 +1985,29 @@ pub async fn handle_responses_ws(
         // client tag is re-resolved here), so re-scope the inbound trace
         // context from the upgrade request's headers before any span starts.
         let (traceparent, tracestate) = inbound_trace_context(&headers);
+        let session_id = inbound_session_id(&headers);
         otel::set_trace_context(
             traceparent.as_deref(),
             tracestate.as_deref(),
-            logger::set_client_tag(&client_tag, logger::set_conn_id(&conn_short, async {
+            otel::set_session_id(
+                session_id.as_deref(),
+                logger::set_client_tag(&client_tag, logger::set_conn_id(&conn_short, async {
         // One server span for the connection's lifetime: every turn's
         // upstream span nests under it, and `conn_short` (this connection's
         // id) groups its turns into one Langfuse session — codex reuses a
         // single WebSocket across the turns of one conversation.
         let conn_cx = otel::server_span("GET /v1/responses", {
             let mut attrs = otel::root_span_attrs("responses");
-            attrs.extend(otel::session_attrs(&conn_short));
+            // `root_span_attrs` already carries `langfuse.session.id` when the
+            // caller sent `x-session-id`. `conn_short` is only a fallback: a
+            // connection is not a conversation (codex reuses one socket across
+            // turns, and one conversation can span sockets), so promoting it to
+            // the session id is a guess — but an ungrouped conversation is
+            // worse than a coarsely grouped one, and the guess is only used
+            // when there is nothing better.
+            if otel::current_session_id().is_none() {
+                attrs.extend(otel::session_attrs(&conn_short));
+            }
             attrs
         });
         logger::info("ws", "WebSocket connection opened for /v1/responses");
@@ -2821,6 +2850,7 @@ pub async fn handle_responses_ws(
 
         logger::info("ws", "WebSocket connection closed");
             })),
+            ),
         )
         .await
     })
@@ -3020,7 +3050,10 @@ pub async fn handle_chat_completions(
     // Strict routing: reject an undeclared model instead of silently
     // forwarding to the default (strata) provider.
     if !state.cfg.is_model_routable(&model) {
-        logger::warn("chat", &format!("Strict routing: rejecting unknown model '{}'", model));
+        logger::warn(
+            "chat",
+            &format!("Strict routing: rejecting unknown model '{}'", model),
+        );
         otel::mark_error(&cx, "unknown model (404)");
         return unknown_model_openai(&model);
     }
@@ -3857,7 +3890,10 @@ pub async fn handle_embeddings(State(state): State<AppState>, body: axum::body::
     // Strict routing: reject an undeclared model instead of silently
     // forwarding to the default (strata) provider.
     if !state.cfg.is_model_routable(&model_alias) {
-        logger::warn("embeddings", &format!("Strict routing: rejecting unknown model '{}'", model_alias));
+        logger::warn(
+            "embeddings",
+            &format!("Strict routing: rejecting unknown model '{}'", model_alias),
+        );
         otel::mark_error(&cx, "unknown model (404)");
         return unknown_model_openai(&model_alias);
     }
@@ -4219,7 +4255,10 @@ pub async fn handle_messages(State(state): State<AppState>, body: axum::body::By
     // Strict routing: reject an undeclared model instead of silently
     // forwarding to the default (strata) provider.
     if !state.cfg.is_model_routable(&model) {
-        logger::warn("messages", &format!("Strict routing: rejecting unknown model '{}'", model));
+        logger::warn(
+            "messages",
+            &format!("Strict routing: rejecting unknown model '{}'", model),
+        );
         otel::mark_error(&cx, "unknown model (404)");
         return unknown_model_anthropic(&model);
     }
@@ -5067,7 +5106,10 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
     // Strict routing: reject an undeclared model instead of silently
     // forwarding to the default (strata) provider.
     if !state.cfg.is_model_routable(&model_alias) {
-        logger::warn("compact", &format!("Strict routing: rejecting unknown model '{}'", model_alias));
+        logger::warn(
+            "compact",
+            &format!("Strict routing: rejecting unknown model '{}'", model_alias),
+        );
         otel::mark_error(&cx, "unknown model (404)");
         return unknown_model_openai(&model_alias);
     }
@@ -5377,7 +5419,10 @@ pub async fn handle_summarize_session(
             // Strict routing: reject an undeclared client-requested model
             // instead of silently forwarding to the default (strata) provider.
             if !state.cfg.is_model_routable(alias) {
-                logger::warn("summarize", &format!("Strict routing: rejecting unknown model '{}'", alias));
+                logger::warn(
+                    "summarize",
+                    &format!("Strict routing: rejecting unknown model '{}'", alias),
+                );
                 otel::mark_error(&cx, "unknown model (404)");
                 return unknown_model_openai(alias);
             }
