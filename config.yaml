@@ -159,9 +159,14 @@ openai-compatibility:
           # tool-calling fit inside the 32 GB Mac budget; window calibrated to
           # the ctx32k tag (native 40960 was aspirational — Ollama served
           # 16384 and truncated silently).
+          # 2026-12-11: Ollama now honors the tag — /api/show reports
+          # num_ctx=32768 and the runtime refuses prompts above 30720
+          # ("prompt is too long: 31064 tokens > 30720 maximum", observed via
+          # the proxy re-emit). Declare the EFFECTIVE 30720 per the 4b
+          # precedent; re-raise only with fresh refusal evidence.
           - name: qwen3:14b-ctx32k
             alias: qwen3-14b
-            context_length: 16384
+            context_length: 30720
             tags: [coding]
           # Claude Code auto mode probes `claude-sonnet-5` on the same base URL
           # as the coding model. Serve that id from the Mac model so the probe
