@@ -274,9 +274,21 @@ fn langfuse_exporter(config: &TracingConfig) -> Result<Option<SpanExporter>, Str
 }
 
 /// Install the OTLP/HTTP span pipeline.
-/// Uses the simple (synchronous) exporter: spans are flushed as soon as
-/// they end, so a dev run shows every request in the web UI without waiting
-/// for a batch to fill or for process exit.
+///
+/// **Batch, not simple.** The simple (synchronous) exporter looks tempting
+/// because spans show up in the UI immediately, but it exports on the thread
+/// that *ends* the span — which here is always a tokio worker. The blocking
+/// reqwest client inside the OTLP exporter calls `block_on`, which builds a
+/// nested current-thread runtime; dropping that runtime inside an async
+/// context panics with "Cannot drop a runtime in a context where blocking is
+/// not allowed". The observable symptom is not a bad trace: the panic takes
+/// down the handler task and the client gets an empty reply (reproduced
+/// 2026-12-11 on the mock-backed instance: `http=000 bytes=0` on the very
+/// first traced request, with the panic on `tokio-rt-worker`). So the choice
+/// is not latency-vs-batching, it is works-vs-panics.
+///
+/// The batch processor moves export to its own thread, and `main`'s shutdown
+/// path already flushes the provider, so nothing is lost at exit.
 ///
 /// A collector endpoint and Langfuse are independent destinations. If either
 /// one is configured and its exporter cannot be built, tracing stays off
@@ -289,7 +301,7 @@ pub fn init_from_env() -> Option<SdkTracerProvider> {
     if !config.otel_endpoint.is_empty() {
         match build_exporter(&config.otel_endpoint, None) {
             Ok(exporter) => {
-                builder = builder.with_simple_exporter(exporter);
+                builder = builder.with_batch_exporter(exporter);
                 installed = true;
             }
             Err(err) => {
@@ -301,7 +313,7 @@ pub fn init_from_env() -> Option<SdkTracerProvider> {
 
     match langfuse_exporter(&config) {
         Ok(Some(exporter)) => {
-            builder = builder.with_simple_exporter(exporter);
+            builder = builder.with_batch_exporter(exporter);
             installed = true;
         }
         Ok(None) => {}
