@@ -285,6 +285,16 @@ impl Config {
         None
     }
 
+    /// True when `key` resolves to a provider/model the catalog declares — a
+    /// plain alias, a `provider/alias` qualified alias, or a backend model ID
+    /// (same matching as `upstream_target`). False means nothing declares it;
+    /// strict routing rejects such requests with 404 instead of silently
+    /// forwarding them to the default (strata) provider, which would run the
+    /// request on a different model than the client asked for.
+    pub fn is_model_routable(&self, key: &str) -> bool {
+        self.upstream_target(key).is_some()
+    }
+
     /// Everything one upstream request needs, from a single lookup: which
     /// provider serves this model, that provider's base URL and optional key,
     /// and the backend model ID. Unknown keys fall back to the default provider

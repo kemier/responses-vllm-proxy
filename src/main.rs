@@ -1187,8 +1187,7 @@ fn sanitize_header_value(raw: &str, max_len: usize) -> Option<String> {
     if v.is_empty() || v.len() > max_len {
         return None;
     }
-    if v
-        .chars()
+    if v.chars()
         .all(|c| c.is_ascii_graphic() && c != '/' && c != '[' && c != ']')
     {
         Some(v.to_string())
@@ -1290,6 +1289,20 @@ async fn conn_id_middleware(
         resolve_conn_id(&mut cache, &key)
     };
     let client_tag = resolve_client_tag(request.headers(), &conn_id);
+    if client_tag == "unknown" {
+        // Attribution gap: no X-Client-Name/X-Client-Id and no User-Agent. Log the
+        // peer so unknown-tag requests stay traceable to a connection source.
+        let path = request.uri().path().to_string();
+        let user_agent = request
+            .headers()
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<none>");
+        logger::warn(
+            "attribution",
+            &format!("unattributed client: peer={peer} path={path} user-agent={user_agent}"),
+        );
+    }
     let (traceparent, tracestate) = inbound_trace_context(request.headers());
     otel::set_trace_context(
         traceparent.as_deref(),
@@ -1400,6 +1413,50 @@ pub async fn handle_health() -> impl IntoResponse {
 }
 
 // ─── POST /v1/responses ────────────────────────────────────────────────────
+/// 404 for a model the catalog does not declare. Strict routing rejects these
+/// up front instead of letting them fall through to the default (strata)
+/// provider, so a typo'd or unavailable model surfaces as an error rather than
+/// silently running on a different backend than the client asked for.
+fn unknown_model_openai(model: &str) -> Response {
+    let body = json!({
+        "error": {
+            "message": format!(
+                "The model `{model}` does not exist or is not declared in the proxy catalog."
+            ),
+            "type": "invalid_request_error",
+            "code": "model_not_found",
+        }
+    });
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&body).unwrap_or_default(),
+        ))
+        .unwrap()
+}
+
+/// Anthropic-shaped 404 for `/v1/messages`, matching the error envelope the
+/// Anthropic SDK parses.
+fn unknown_model_anthropic(model: &str) -> Response {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "not_found_error",
+            "message": format!(
+                "The model `{model}` does not exist or is not declared in the proxy catalog."
+            ),
+        }
+    });
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&body).unwrap_or_default(),
+        ))
+        .unwrap()
+}
+
 pub async fn handle_responses(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
     // OTel: one trace per request lifecycle; the span ends on every return
     // path because the context drops at scope exit (tracing.md model).
@@ -1418,6 +1475,14 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_string();
+
+    // Strict routing: reject an undeclared model instead of silently
+    // forwarding to the default (strata) provider.
+    if !state.cfg.is_model_routable(&model_alias) {
+        logger::warn("responses", &format!("Strict routing: rejecting unknown model '{}'", model_alias));
+        otel::mark_error(&cx, "unknown model (404)");
+        return unknown_model_openai(&model_alias);
+    }
 
     // Resolve alias → backend model ID
     let backend_model = state.cfg.resolve_model(&model_alias);
@@ -1625,8 +1690,8 @@ pub async fn handle_responses(State(state): State<AppState>, body: axum::body::B
             let inner = async move {
                 let mut stream = byte_stream;
                 let mut buffer = String::new();
-                        // First streamed chunk → completion_start_time (TTFT).
-                        let mut ttft_stamped = false;
+                // First streamed chunk → completion_start_time (TTFT).
+                let mut ttft_stamped = false;
                 // Read cursor: bytes before this offset have already been
                 // processed. Instead of drain(..pos+1) which shifts all
                 // remaining bytes left (O(n²) for n lines), we advance the
@@ -1895,7 +1960,23 @@ pub async fn handle_responses_ws(
         // spawn, so re-resolve here from the upgrade request's headers
         // (same resolution as conn_id_middleware).
         let client_tag = resolve_client_tag(&headers, &conn_short);
-        logger::set_client_tag(&client_tag, logger::set_conn_id(&conn_short, async {
+        // Task-locals do not survive `on_upgrade`'s spawn (the reason the
+        // client tag is re-resolved here), so re-scope the inbound trace
+        // context from the upgrade request's headers before any span starts.
+        let (traceparent, tracestate) = inbound_trace_context(&headers);
+        otel::set_trace_context(
+            traceparent.as_deref(),
+            tracestate.as_deref(),
+            logger::set_client_tag(&client_tag, logger::set_conn_id(&conn_short, async {
+        // One server span for the connection's lifetime: every turn's
+        // upstream span nests under it, and `conn_short` (this connection's
+        // id) groups its turns into one Langfuse session — codex reuses a
+        // single WebSocket across the turns of one conversation.
+        let conn_cx = otel::server_span("GET /v1/responses", {
+            let mut attrs = otel::root_span_attrs("responses");
+            attrs.extend(otel::session_attrs(&conn_short));
+            attrs
+        });
         logger::info("ws", "WebSocket connection opened for /v1/responses");
 
         // ── Connection-reuse state ─────────────────────────────────────
@@ -2024,6 +2105,19 @@ pub async fn handle_responses_ws(
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                .to_string();
+
+            // Strict routing: reject an undeclared model instead of silently
+            // forwarding to the default (strata) provider.
+            if !state.cfg.is_model_routable(&model_alias) {
+                logger::warn("ws", &format!("Strict routing: rejecting unknown model '{}'", model_alias));
+                let _ = socket.send(axum::extract::ws::Message::Text(
+                    format!(
+                        "{{\"type\":\"error\",\"status\":404,\"error\":{{\"message\":\"The model `{}` does not exist or is not declared in the proxy catalog.\"}}}}",
+                        model_alias
+                    )
+                )).await;
+                continue 'connection;
+            }
 
             let backend_model = state.cfg.resolve_model(&model_alias);
 
@@ -2336,6 +2430,14 @@ pub async fn handle_responses_ws(
                 continue 'connection; // keep connection alive for compact/retry
             }
 
+            // Per-turn upstream span under the connection span. `turn_cx`
+            // drops — and the span ends — at the end of this loop iteration
+            // on every path, `continue 'connection` included.
+            let turn_cx = otel::client_span(
+                &conn_cx,
+                "upstream.chat",
+                otel::upstream_chat_attrs(&backend_model),
+            );
                        let upstream = state.cfg.upstream_for(&backend_model);
                        let base_url = upstream.base_url;
            let url = format!("{}/chat/completions", base_url);
@@ -2368,6 +2470,7 @@ pub async fn handle_responses_ws(
                         match result {
                             Ok(r) => break r,
                             Err(e) => {
+                                otel::mark_error(&turn_cx, &format!("upstream transport error: {}", e));
                                 let _ = socket.send(axum::extract::ws::Message::Text(
                                     format!("{{\"error\":\"Upstream: {}\"}}", e)
                                 )).await;
@@ -2387,6 +2490,7 @@ pub async fn handle_responses_ws(
                 let status = resp.status();
                 let body_text = resp.text().await.unwrap_or_default();
                 logger::error("ws", &format!("Upstream {}: {}", status, logger::extract_error_summary(&body_text, 300)));
+                otel::mark_error(&turn_cx, &format!("upstream returned {}", status));
                 logger::error_request("ws-responses", &cc_payload.to_string(), &body_text, status.as_u16());
                 // Send error in the format codex's parse_wrapped_websocket_error_event expects:
                 //   {"type":"error","status":<code>,"error":{"message":"..."}}
@@ -2712,7 +2816,9 @@ pub async fn handle_responses_ws(
         }
 
         logger::info("ws", "WebSocket connection closed");
-        })).await
+            })),
+        )
+        .await
     })
 }
 
@@ -2906,6 +3012,14 @@ pub async fn handle_chat_completions(
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_string();
+
+    // Strict routing: reject an undeclared model instead of silently
+    // forwarding to the default (strata) provider.
+    if !state.cfg.is_model_routable(&model) {
+        logger::warn("chat", &format!("Strict routing: rejecting unknown model '{}'", model));
+        otel::mark_error(&cx, "unknown model (404)");
+        return unknown_model_openai(&model);
+    }
 
     let backend_model = state.cfg.resolve_model(&model);
 
@@ -3732,6 +3846,14 @@ pub async fn handle_embeddings(State(state): State<AppState>, body: axum::body::
         .unwrap_or("unknown")
         .to_string();
 
+    // Strict routing: reject an undeclared model instead of silently
+    // forwarding to the default (strata) provider.
+    if !state.cfg.is_model_routable(&model_alias) {
+        logger::warn("embeddings", &format!("Strict routing: rejecting unknown model '{}'", model_alias));
+        otel::mark_error(&cx, "unknown model (404)");
+        return unknown_model_openai(&model_alias);
+    }
+
     // Resolve alias → backend model id (e.g. "bge-m3" → "BAAI/bge-m3/...").
     let backend_model = state.cfg.resolve_model(&model_alias);
     request_json["model"] = json!(backend_model);
@@ -3779,7 +3901,11 @@ pub async fn handle_embeddings(State(state): State<AppState>, body: axum::body::
                     ("prompt_tokens", "gen_ai.usage.input_tokens"),
                     ("total_tokens", "gen_ai.usage.total_tokens"),
                 ] {
-                    if let Some(n) = parsed.get("usage").and_then(|u| u.get(json_key)).and_then(|v| v.as_u64()) {
+                    if let Some(n) = parsed
+                        .get("usage")
+                        .and_then(|u| u.get(json_key))
+                        .and_then(|v| v.as_u64())
+                    {
                         usage_attrs.push(otel::kv(attr, &n.to_string()));
                     }
                 }
@@ -4081,6 +4207,14 @@ pub async fn handle_messages(State(state): State<AppState>, body: axum::body::By
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_string();
+
+    // Strict routing: reject an undeclared model instead of silently
+    // forwarding to the default (strata) provider.
+    if !state.cfg.is_model_routable(&model) {
+        logger::warn("messages", &format!("Strict routing: rejecting unknown model '{}'", model));
+        otel::mark_error(&cx, "unknown model (404)");
+        return unknown_model_anthropic(&model);
+    }
 
     let backend_model = state.cfg.resolve_model(&model);
 
@@ -4891,10 +5025,18 @@ async fn continue_messages(
 
 // ─── POST /backend-api/codex/responses/compact ─────────────────────────────
 pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    // OTel: one trace per request lifecycle; the span ends on every return
+    // path because the context drops at scope exit (same model as
+    // handle_responses).
+    let cx = otel::server_span(
+        "POST /v1/responses/compact",
+        otel::root_span_attrs("compact"),
+    );
     let mut request_json: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             logger::error("compact", &format!("Invalid JSON: {}", e));
+            otel::mark_error(&cx, &format!("Invalid JSON: {}", e));
             return (StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)).into_response();
         }
     };
@@ -4910,7 +5052,23 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
         .unwrap_or("unknown")
         .to_string();
 
+    // Strict routing: reject an undeclared model instead of silently
+    // forwarding to the default (strata) provider.
+    if !state.cfg.is_model_routable(&model_alias) {
+        logger::warn("compact", &format!("Strict routing: rejecting unknown model '{}'", model_alias));
+        otel::mark_error(&cx, "unknown model (404)");
+        return unknown_model_openai(&model_alias);
+    }
+
     let backend_model = state.cfg.resolve_model(&model_alias);
+    otel::add_attrs(
+        &cx,
+        vec![
+            otel::kv("gen_ai.request.model", &model_alias),
+            otel::kv("gen_ai.response.model", &backend_model),
+        ],
+    );
+    otel::add_attrs(&cx, otel::observation_input_attrs(&request_json));
 
     let mut cc_payload =
         translate_request::responses_to_chat_completions(&backend_model, &request_json, false);
@@ -4942,6 +5100,7 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
         ));
     }
     if let Some(resp) = context_overflow_response(&state, &model_alias, estimated_tokens) {
+        otel::mark_error(&cx, "context overflow (400)");
         return resp;
     }
 
@@ -4956,6 +5115,11 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
         ),
     );
 
+    let up_cx = otel::client_span(
+        &cx,
+        "upstream.chat",
+        otel::upstream_chat_attrs(&backend_model),
+    );
     let (resp_result, upstream_attempts) = send_upstream_retry(state.cfg.request_retry, || {
         let req = state
             .http_client
@@ -4979,9 +5143,11 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
                     upstream_attempts, e
                 ),
             );
+            otel::mark_error(&up_cx, &format!("upstream transport error: {}", e));
             return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
         }
     };
+    otel::add_attrs(&up_cx, otel::attempt_attrs(upstream_attempts));
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -5000,6 +5166,7 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
             &body_text,
             status.as_u16(),
         );
+        otel::mark_error(&up_cx, &format!("upstream returned {}", status));
         return (status, body_text).into_response();
     }
 
@@ -5011,6 +5178,8 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
     let mut read_pos: usize = 0;
     let mut full_text = String::new();
     let mut finish_reason: Option<String> = None;
+    // Last usage chunk seen on the SSE stream (include_usage is requested).
+    let mut usage: Option<(i64, i64, i64, i64)> = None;
 
     while let Some(chunk_result) = stream.next().await {
         match chunk_result {
@@ -5024,6 +5193,10 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
                     if let Some(data) = line.strip_prefix("data: ") {
                         if data.trim() == "[DONE]" {
                             continue;
+                        }
+                        // Usage chunk → span carries tokens for Langfuse cost.
+                        if let Some(u) = otel::scan_usage_line(data) {
+                            usage = Some(u);
                         }
                         if let Ok(chunk_json) = serde_json::from_str::<Value>(data) {
                             // Extract text delta
@@ -5056,6 +5229,7 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
             }
             Err(e) => {
                 logger::error("compact", &format!("Stream error: {}", e));
+                otel::mark_error(&up_cx, &format!("stream error: {}", e));
                 break;
             }
         }
@@ -5067,6 +5241,9 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
         if !remaining.is_empty() {
             if let Some(data) = remaining.strip_prefix("data: ") {
                 if data.trim() != "[DONE]" {
+                    if let Some(u) = otel::scan_usage_line(data) {
+                        usage = Some(u);
+                    }
                     if let Ok(chunk_json) = serde_json::from_str::<Value>(data) {
                         if let Some(choices) = chunk_json.get("choices").and_then(|c| c.as_array())
                         {
@@ -5099,6 +5276,14 @@ pub async fn handle_compact(State(state): State<AppState>, body: axum::body::Byt
             finish_reason
         ),
     );
+
+    // Usage + output on the root span — same placement handle_responses and
+    // handle_messages use, so cost lands in Langfuse and the file keeps one
+    // convention.
+    if let Some(u) = usage {
+        otel::add_attrs(&cx, otel::usage_attrs_with_cache(u.0, u.1, u.2, u.3));
+    }
+    otel::add_attrs(&cx, otel::observation_output_attrs(&full_text));
 
     let compaction_item = json!({
         "type": "compaction",
@@ -5133,10 +5318,18 @@ pub async fn handle_summarize_session(
     State(state): State<AppState>,
     body: axum::body::Bytes,
 ) -> Response {
+    // OTel: one trace per request lifecycle; the span ends on every return
+    // path because the context drops at scope exit (same model as
+    // handle_responses).
+    let cx = otel::server_span(
+        "POST /v1/summarize-session",
+        otel::root_span_attrs("summarize"),
+    );
     let request_json: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             logger::error("summarize", &format!("Invalid JSON: {}", e));
+            otel::mark_error(&cx, &format!("Invalid JSON: {}", e));
             return (StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)).into_response();
         }
     };
@@ -5144,6 +5337,7 @@ pub async fn handle_summarize_session(
     let messages = match request_json.get("messages").and_then(|m| m.as_array()) {
         Some(arr) if !arr.is_empty() => arr.clone(),
         _ => {
+            otel::mark_error(&cx, "Body must contain non-empty 'messages' array");
             return (
                 StatusCode::BAD_REQUEST,
                 "Body must contain non-empty 'messages' array",
@@ -5168,6 +5362,13 @@ pub async fn handle_summarize_session(
 
     let summary_model = match requested_model {
         Some(alias) => {
+            // Strict routing: reject an undeclared client-requested model
+            // instead of silently forwarding to the default (strata) provider.
+            if !state.cfg.is_model_routable(alias) {
+                logger::warn("summarize", &format!("Strict routing: rejecting unknown model '{}'", alias));
+                otel::mark_error(&cx, "unknown model (404)");
+                return unknown_model_openai(alias);
+            }
             let resolved = state.cfg.resolve_model(alias);
             logger::info(
                 "summarize",
@@ -5181,6 +5382,25 @@ pub async fn handle_summarize_session(
         "summarize",
         &format!("Selected summary model: {}", summary_model),
     );
+    {
+        // Requested alias when the client named one, else the auto-selected
+        // model; the resolved backend model is the response side of the pair.
+        let requested = requested_model.unwrap_or("");
+        otel::add_attrs(
+            &cx,
+            vec![
+                otel::kv(
+                    "gen_ai.request.model",
+                    if requested.is_empty() {
+                        &summary_model
+                    } else {
+                        requested
+                    },
+                ),
+                otel::kv("gen_ai.response.model", &summary_model),
+            ],
+        );
+    }
 
     // ── Build summarization prompt ─────────────────────────────────────────
     let conversation_text = messages
@@ -5232,6 +5452,7 @@ Keep the summary under 500 words. Do not include code blocks — describe change
         "max_tokens": 2000,
         "temperature": 0.3
     });
+    otel::add_attrs(&cx, otel::observation_input_attrs(&cc_payload));
 
     // ── Send to backend ───────────────────────────────────────────────────
     let upstream = state.cfg.upstream_for(&summary_model);
@@ -5243,6 +5464,11 @@ Keep the summary under 500 words. Do not include code blocks — describe change
         &format!("POST {} model={}", url, summary_model),
     );
 
+    let up_cx = otel::client_span(
+        &cx,
+        "upstream.chat",
+        otel::upstream_chat_attrs(&summary_model),
+    );
     let (resp_result, upstream_attempts) = send_upstream_retry(state.cfg.request_retry, || {
         let req = state
             .http_client
@@ -5266,9 +5492,11 @@ Keep the summary under 500 words. Do not include code blocks — describe change
                     upstream_attempts, e
                 ),
             );
+            otel::mark_error(&up_cx, &format!("upstream transport error: {}", e));
             return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
         }
     };
+    otel::add_attrs(&up_cx, otel::attempt_attrs(upstream_attempts));
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -5281,6 +5509,7 @@ Keep the summary under 500 words. Do not include code blocks — describe change
                 logger::extract_error_summary(&body_text, 300)
             ),
         );
+        otel::mark_error(&up_cx, &format!("upstream returned {}", status));
         return (status, body_text).into_response();
     }
 
@@ -5292,6 +5521,8 @@ Keep the summary under 500 words. Do not include code blocks — describe change
     let mut read_pos: usize = 0;
     let mut full_text = String::new();
     let mut finish_reason: Option<String> = None;
+    // Last usage chunk seen on the SSE stream (include_usage is requested).
+    let mut usage: Option<(i64, i64, i64, i64)> = None;
 
     while let Some(chunk_result) = stream.next().await {
         match chunk_result {
@@ -5305,6 +5536,10 @@ Keep the summary under 500 words. Do not include code blocks — describe change
                     if let Some(data) = line.strip_prefix("data: ") {
                         if data.trim() == "[DONE]" {
                             continue;
+                        }
+                        // Usage chunk → span carries tokens for Langfuse cost.
+                        if let Some(u) = otel::scan_usage_line(data) {
+                            usage = Some(u);
                         }
                         if let Ok(chunk_json) = serde_json::from_str::<Value>(data) {
                             if let Some(choices) =
@@ -5335,6 +5570,7 @@ Keep the summary under 500 words. Do not include code blocks — describe change
             }
             Err(e) => {
                 logger::error("summarize", &format!("Stream error: {}", e));
+                otel::mark_error(&up_cx, &format!("stream error: {}", e));
                 break;
             }
         }
@@ -5346,6 +5582,9 @@ Keep the summary under 500 words. Do not include code blocks — describe change
         if !remaining.is_empty() {
             if let Some(data) = remaining.strip_prefix("data: ") {
                 if data.trim() != "[DONE]" {
+                    if let Some(u) = otel::scan_usage_line(data) {
+                        usage = Some(u);
+                    }
                     if let Ok(chunk_json) = serde_json::from_str::<Value>(data) {
                         if let Some(choices) = chunk_json.get("choices").and_then(|c| c.as_array())
                         {
@@ -5378,6 +5617,12 @@ Keep the summary under 500 words. Do not include code blocks — describe change
             finish_reason
         ),
     );
+
+    // Usage + output on the root span — same placement the other handlers use.
+    if let Some(u) = usage {
+        otel::add_attrs(&cx, otel::usage_attrs_with_cache(u.0, u.1, u.2, u.3));
+    }
+    otel::add_attrs(&cx, otel::observation_output_attrs(&full_text));
 
     let response_obj = json!({
         "summary": if full_text.is_empty() {
