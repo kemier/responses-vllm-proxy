@@ -480,7 +480,17 @@ pub fn server_span(name: &str, attrs: Vec<KeyValue>) -> Context {
             attrs,
         );
     }
-    root_span(name, SpanKind::Server, attrs)
+    root_span(name, SpanKind::Server, server_root_attrs(name, attrs))
+}
+
+/// Attributes for a span that roots its own trace (no inbound traceparent:
+/// bare callers and the claude path). Langfuse renders nameless traces as
+/// "undefined" in the UI, so the route name becomes the trace name. The
+/// join path must NOT carry this — there the caller's root owns the name.
+pub fn server_root_attrs(name: &str, attrs: Vec<KeyValue>) -> Vec<KeyValue> {
+    let mut all = attrs;
+    all.push(kv("langfuse.trace.name", name));
+    all
 }
 
 /// Attributes every span of a request should carry, whatever its kind:
@@ -909,10 +919,10 @@ pub fn root_span_attrs(operation: &str) -> Vec<KeyValue> {
 #[cfg(test)]
 mod tests {
     use super::{
-        base64_encode, chat_completion_content, extract_system_prompt, langfuse_traces_url,
+        base64_encode, chat_completion_content, extract_system_prompt, kv, langfuse_traces_url,
         observation_input_attrs, observation_output_attrs, parse_tracing_env, scan_usage_line,
-        session_attrs, set_session_id, upstream_chat_attrs, usage_attrs, usage_attrs_from_body,
-        usage_attrs_from_value, usage_attrs_with_cache, TRACE_INPUT_CAP,
+        server_root_attrs, session_attrs, set_session_id, upstream_chat_attrs, usage_attrs,
+        usage_attrs_from_body, usage_attrs_from_value, usage_attrs_with_cache, TRACE_INPUT_CAP,
     };
 
     // The inbound `x-session-id` must reach the span, otherwise a conversation
@@ -949,6 +959,20 @@ mod tests {
         assert_eq!(base64_encode(b"pk:sk"), "cGs6c2s=");
         assert_eq!(base64_encode(b"a"), "YQ==");
         assert_eq!(base64_encode(b"ab"), "YWI=");
+    }
+
+    #[test]
+    fn root_trace_spans_carry_a_langfuse_trace_name() {
+        // The proxy roots its own trace when no inbound traceparent arrives
+        // (bare callers, claude path). Langfuse renders nameless traces as
+        // "undefined" in the UI, so the root attributes must name the trace
+        // after the route while preserving the caller-provided attributes.
+        let base = vec![kv("gen_ai.operation.name", "chat")];
+        let attrs = server_root_attrs("POST /v1/messages", base);
+        let dump = format!("{attrs:?}");
+        assert!(dump.contains("langfuse.trace.name"), "{dump}");
+        assert!(dump.contains("POST /v1/messages"), "{dump}");
+        assert!(dump.contains("gen_ai.operation.name"), "{dump}");
     }
 
     #[test]

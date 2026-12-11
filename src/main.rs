@@ -3507,6 +3507,13 @@ pub async fn handle_chat_completions(
                             }),
                         });
                         let body_bytes = serde_json::to_vec(&openai).unwrap_or_default();
+                        // Billing owner is the gateway: stamp usage from the
+                        // translated OpenAI-shaped body (same extractor as the
+                        // passthrough path — no second mapping). Without this,
+                        // every non-streaming Ollama call (MemoryCore
+                        // extraction et al.) landed as $0 while streaming and
+                        // passthrough calls were priced.
+                        otel::add_attrs(&cx, otel::usage_attrs_from_body(&body_bytes));
                         return (StatusCode::OK, axum::body::Bytes::from(body_bytes))
                             .into_response();
                     }
