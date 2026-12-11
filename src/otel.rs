@@ -73,6 +73,25 @@ pub fn current_traceparent() -> Option<String> {
     TRACE_PARENT.try_get().ok().flatten()
 }
 
+/// The trace id of the span the current task is running under, as 32
+/// lowercase hex characters — the form the OTLP/UI side uses, so a log line
+/// can be pasted straight into Jaeger/Tempo/Langfuse.
+///
+/// `None` when there is no active span (background tasks before any span
+/// starts) *and* when tracing is off: with no tracer provider installed the
+/// global tracer is NoOp and `SpanContext::is_valid()` is false, so a
+/// half-configured proxy never prints `00000000000000000000000000000000`
+/// into every line. Callers append the field only when it is `Some`, which
+/// keeps log lines byte-identical to before for untraced requests.
+pub fn current_trace_id() -> Option<String> {
+    let cx = Context::current();
+    let span_context = cx.span().span_context().clone();
+    if !span_context.is_valid() {
+        return None;
+    }
+    Some(span_context.trace_id().to_string())
+}
+
 const TRACING_KEYS: &[&str] = &[
     "OTEL_TRACES_ENDPOINT",
     "LANGFUSE_PUBLIC_KEY",
@@ -629,6 +648,7 @@ pub fn attempt_attrs(attempts: u32) -> Vec<KeyValue> {
 /// - OpenAI chat: `messages[role=system]`, content as string or content-part array
 /// - Anthropic Messages: top-level `system`, string or `[{type:text,text}]` array
 /// - OpenAI Responses: top-level `instructions`, string or part array
+///
 /// Concatenated with newlines; empty when the request carries none.
 pub fn extract_system_prompt(request: &Value) -> String {
     let mut chunks: Vec<String> = vec![];

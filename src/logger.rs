@@ -19,6 +19,11 @@ struct LogRecord {
     /// resolved once per request in `conn_id_middleware` from the
     /// `X-Client-Name`/`X-Client-Id` headers (User-Agent fallback).
     client: Option<String>,
+    /// W3C trace id of the span this line was written under, if any. Read
+    /// from the current OTel context (not a task-local) so it needs no
+    /// plumbing through handlers — `otel::server_span` already put the span
+    /// there. Rendered as `[trace:<32 hex>]`; absent when tracing is off.
+    trace: Option<String>,
 }
 
 // Task-local storage for the per-connection/request UUID.
@@ -356,6 +361,31 @@ fn rotate_if_needed(state: &mut LoggerState) {
     );
 }
 
+/// The one place a log line is rendered, so the file, stderr and the
+/// uninitialised fallback cannot drift apart.
+///
+/// Field order is `[ts] [conn] [client] [level] [module] msg`, with the trace
+/// id appended *last* as `[trace:<32 hex>]`. Last on purpose: every existing
+/// line keeps its exact byte prefix, so log parsers and `grep ^\[` tooling
+/// that already key off the leading fields keep working, and a trailing field
+/// is the only addition — not a shift. Untraced lines get no field at all
+/// rather than a `[trace:----------------]` placeholder, because a 32-dash
+/// column in every line costs readability and buys nothing: the absence of
+/// the field already means "not traced".
+fn format_line(rec: &LogRecord, timestamp: &str) -> String {
+    let conn = rec.conn_id.as_deref().unwrap_or("--------");
+    let client = rec.client.as_deref().unwrap_or("--------");
+    let level_str = format!("{:<5}", rec.level.as_str());
+    let trace = match rec.trace.as_deref() {
+        Some(id) => format!(" [trace:{id}]"),
+        None => String::new(),
+    };
+    format!(
+        "[{}] [{}] [{}] [{}] [{}] {}{}\n",
+        timestamp, conn, client, level_str, rec.module, rec.message, trace
+    )
+}
+
 /// Write a single record to file and/or stderr. Called only by the
 /// background writer task, so no locking is required.
 fn write_record(state: &mut LoggerState, rec: LogRecord) {
@@ -363,14 +393,7 @@ fn write_record(state: &mut LoggerState, rec: LogRecord) {
         return;
     }
 
-    let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
-    let level_str = format!("{:<5}", rec.level.as_str());
-    let conn = rec.conn_id.as_deref().unwrap_or("--------");
-    let client = rec.client.as_deref().unwrap_or("--------");
-    let line = format!(
-        "[{}] [{}] [{}] [{}] [{}] {}\n",
-        timestamp, conn, client, level_str, rec.module, rec.message
-    );
+    let line = format_line(&rec, &Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
 
     // Write to file
     if let Some(ref mut file) = state.file {
@@ -401,6 +424,7 @@ fn enqueue(level: LogLevel, module: &str, message: &str) {
     // try_get to avoid panicking outside a tokio runtime context.
     let conn_id = CONN_ID.try_get().ok().flatten();
     let client = CLIENT_TAG.try_get().ok().flatten();
+    let trace = crate::otel::current_trace_id();
 
     if let Some(sender) = SENDER.get() {
         let record = LogRecord {
@@ -409,6 +433,7 @@ fn enqueue(level: LogLevel, module: &str, message: &str) {
             message: message.to_string(),
             conn_id,
             client,
+            trace,
         };
         if sender.try_send(record).is_err() {
             // Channel full or closed — drop and count. Emit stderr only at
@@ -428,19 +453,16 @@ fn enqueue(level: LogLevel, module: &str, message: &str) {
         }
     } else {
         // Logger not initialized — emit directly to stderr as a fallback.
-        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
-        let conn = conn_id.as_deref().unwrap_or("--------");
-        let client = client.as_deref().unwrap_or("--------");
-        let _ = writeln!(
-            io::stderr(),
-            "[{}] [{}] [{}] [{}] [{}] {}",
-            timestamp,
-            conn,
+        let rec = LogRecord {
+            level,
+            module: module.to_string(),
+            message: message.to_string(),
+            conn_id,
             client,
-            format_args!("{:<5}", level.as_str()),
-            module,
-            message
-        );
+            trace,
+        };
+        let line = format_line(&rec, &Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+        let _ = io::stderr().write_all(line.as_bytes());
     }
 }
 
@@ -647,5 +669,56 @@ mod tests {
         // When no scope is set, try_get returns Err(AccessError) → None
         let val = CONN_ID.try_get().ok().flatten();
         assert_eq!(val, None);
+    }
+
+    fn record(trace: Option<&str>) -> LogRecord {
+        LogRecord {
+            level: LogLevel::Info,
+            module: "upstream".to_string(),
+            message: "chat -> qwen3.8 (200)".to_string(),
+            conn_id: Some("deadbeef".to_string()),
+            client: Some("claude-code-acp/a1b2c3d4".to_string()),
+            trace: trace.map(|s| s.to_string()),
+        }
+    }
+
+    // An untraced line must stay byte-identical to the pre-trace format, so
+    // existing log parsers and greps keep matching. This is the regression
+    // guard for "adding a field" turning into "shifting every field".
+    #[test]
+    fn untraced_line_keeps_the_original_shape() {
+        let line = format_line(&record(None), "2026-12-11 10:00:00");
+        assert_eq!(
+            line,
+            "[2026-12-11 10:00:00] [deadbeef] [claude-code-acp/a1b2c3d4] [info ] [upstream] chat -> qwen3.8 (200)\n"
+        );
+    }
+
+    #[test]
+    fn traced_line_appends_the_id_trailing() {
+        let line = format_line(&record(Some("4bf92f3577b34da6a3ce929d0e0e4736")), "T");
+        // Trailing, not leading: the prefix is untouched.
+        assert!(line.starts_with("[T] [deadbeef] [claude-code-acp/a1b2c3d4] [info ] [upstream] "));
+        assert!(line.ends_with("[trace:4bf92f3577b34da6a3ce929d0e0e4736]\n"));
+        // Exactly one field was added, nothing else moved.
+        assert_eq!(line.matches("[trace:").count(), 1);
+    }
+
+    // Missing conn/client still render their 8-dash placeholders; the trace
+    // field has no placeholder by design (see `format_line`).
+    #[test]
+    fn unset_correlation_fields_render_placeholders_except_trace() {
+        let mut rec = record(None);
+        rec.conn_id = None;
+        rec.client = None;
+        let line = format_line(&rec, "T");
+        assert_eq!(line, "[T] [--------] [--------] [info ] [upstream] chat -> qwen3.8 (200)\n");
+    }
+
+    // With no provider installed the global tracer is NoOp, so there is no
+    // valid span context and every line must stay bare.
+    #[test]
+    fn no_span_means_no_trace_field() {
+        assert_eq!(crate::otel::current_trace_id(), None);
     }
 }
