@@ -33,6 +33,78 @@ use tokio::time::{interval, Duration};
 /// incremental requests. Now it's loaded once and shared via Arc.
 pub type ModelCatalog = Arc<Option<Value>>;
 
+/// Provider base-url for the provider that declares `backend_model` (by name or
+/// alias), so we can ask that provider for its human-readable model names.
+fn provider_base_for_model(cfg: &config::Config, backend_model: &str) -> Option<(String, Option<String>)> {
+    for p in &cfg.openai_compatibility {
+        if p.models
+            .iter()
+            .any(|m| m.name == backend_model || m.alias == backend_model)
+        {
+            return Some((p.base_url.clone(), p.api_key.clone()));
+        }
+    }
+    None
+}
+
+/// Cache of provider `/v1/models` `name` per `{base}|{model_id}`, so client-facing
+/// and traced model names show the provider's human-readable name (e.g.
+/// `DeepSeek-V4.1-Flash`) instead of the raw backend id. Short TTL: versions can
+/// roll over and we must not pin a stale name.
+static MODEL_DISPLAY_NAMES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+
+const MODEL_DISPLAY_NAME_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+async fn resolve_display_model(state: &AppState, backend_model: &str) -> String {
+    let Some((base, api_key)) = provider_base_for_model(&state.cfg, backend_model) else {
+        return backend_model.to_string();
+    };
+    let key = format!("{base}|{backend_model}");
+    {
+        let cache = MODEL_DISPLAY_NAMES.get_or_init(Default::default);
+        if let Ok(guard) = cache.lock() {
+            if let Some((name, at)) = guard.get(&key) {
+                if at.elapsed() < MODEL_DISPLAY_NAME_TTL {
+                    return name.clone();
+                }
+            }
+        }
+    }
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let mut request = state.http_client.get(&url);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let mut found: Option<String> = None;
+    if let Ok(resp) = request.send().await {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<Value>().await {
+                if let Some(data) = json.get("data").and_then(|d| d.as_array()) {
+                    for m in data {
+                        if m.get("id").and_then(|i| i.as_str()) == Some(backend_model) {
+                            if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
+                                found = Some(name.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(name) = found {
+        let cache = MODEL_DISPLAY_NAMES.get_or_init(Default::default);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, (name.clone(), std::time::Instant::now()));
+        }
+        name
+    } else {
+        backend_model.to_string()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<config::Config>,
@@ -4764,7 +4836,7 @@ async fn continue_messages(
                 let retry_api_key = upstream.api_key.clone();
                 let retry_request = cc_request.clone();
 
-                let model_for_translator = backend_model.clone();
+                let model_for_translator = resolve_display_model(&state, &backend_model).await;
                 let conn_id = logger::current_conn_id();
                 let client_tag = logger::current_client_tag();
                 let otel_cx = cx.clone();
@@ -5042,8 +5114,9 @@ async fn continue_messages(
                         ))
                         .unwrap();
                 }
+                let display_model = resolve_display_model(&state, &backend_model).await;
                 let anthropic_response = translate_anthropic::chat_completions_to_anthropic(
-                    &backend_model,
+                    &display_model,
                     &cc_response,
                 );
                 Response::builder()
