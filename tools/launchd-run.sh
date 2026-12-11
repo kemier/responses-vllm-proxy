@@ -31,4 +31,20 @@ if [ -z "${STRATA_UBUNTU_KEY:-}" ]; then
 fi
 
 export STRATA_UBUNTU_KEY
+
+# DeepSeek upstream key for the `deepseek` provider. Optional: without it the
+# proxy still starts and deepseek requests fail upstream with 401 (observable
+# in the response + logs), so warn instead of exiting like the strata key.
+if [ -z "${DEEPSEEK_API_KEY:-}" ]; then
+  DEEPSEEK_KEY_FILE="${HOME}/.deepseek/api-key"
+  if [ -f "$DEEPSEEK_KEY_FILE" ]; then
+    DEEPSEEK_API_KEY="$(tr -d '\n' < "$DEEPSEEK_KEY_FILE")"
+  else
+    echo "WARNING: DEEPSEEK_API_KEY unresolved (~/.deepseek/api-key missing); deepseek models will fail upstream auth" >&2
+  fi
+fi
+if [ -n "${DEEPSEEK_API_KEY:-}" ]; then
+  export DEEPSEEK_API_KEY
+fi
+
 exec "$ROOT/target/release/vllm-proxy"

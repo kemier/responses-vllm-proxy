@@ -99,16 +99,12 @@ openai-compatibility:
       # span so Langfuse can compute cost (needs a custom model definition).
       stream-usage: true
       # 2026-12-05: Ubuntu Strata now serves Qwen4-35B-A3B UD-Q4_K_XL
-      # (1M context, vision on). deepseek-v4.1-flash still maps here for
-      # older clients; the old coder alias was removed from the catalog.
+      # (1M context, vision on). 2026-12-11: the deepseek-v4.1-flash alias
+      # moved to the real `deepseek` provider below — it used to map here to
+      # qwen4, so picking a "DeepSeek" model silently ran on strata instead.
       models:
           - name: qwen4-35b-a3b-ud-q4_k_xl
             alias: qwen4-35b-a3b-ud-q4_k_xl
-            context_length: 1048576
-            tags: [coding, reasoning, vision]
-            input_modalities: [text, image]
-          - name: qwen4-35b-a3b-ud-q4_k_xl
-            alias: deepseek-v4.1-flash
             context_length: 1048576
             tags: [coding, reasoning, vision]
             input_modalities: [text, image]
@@ -246,6 +242,35 @@ openai-compatibility:
             alias: qwen34b-subagent
             context_length: 32768
             tags: [fast]
+    # 2026-12-11: Real DeepSeek API (api.deepseek.com), OpenAI-compatible.
+    # Key comes from DEEPSEEK_API_KEY (resolved by tools/launchd-run.sh from
+    # ~/.deepseek/api-key), so this tracked file never carries the secret.
+    # Verified 2026-12-11: Bearer auth works, stream_options.include_usage is
+    # honored, deepseek-flash == DeepSeek-V4.1-Flash (1M ctx, vision).
+    # The legacy deepseek-v4.1-flash alias points here (not strata) so a
+    # "DeepSeek v4 flash" pick runs on real DeepSeek instead of silently
+    # falling back to the default strata provider.
+    - name: "deepseek"
+      prefix: "deepseek"
+      base-url: "https://api.deepseek.com/v1"
+      api-key-env: "DEEPSEEK_API_KEY"
+      stream-usage: true
+      models:
+          - name: deepseek-flash
+            alias: deepseek-flash
+            context_length: 1048576
+            tags: [coding, reasoning, vision]
+            input_modalities: [text, image]
+          - name: deepseek-flash
+            alias: deepseek-v4.1-flash
+            context_length: 1048576
+            tags: [coding, reasoning, vision]
+            input_modalities: [text, image]
+          - name: deepseek-v4-pro
+            alias: deepseek-v4-pro
+            context_length: 1048576
+            tags: [coding, reasoning]
+            input_modalities: [text]
 # Fallback captioner only for text-only backends. Ubuntu Qwen4 declares
 # input_modalities [text, image], so images go straight to Strata; this
 # remains for any remaining text-only alias that somehow receives an image.
