@@ -112,3 +112,10 @@ Use conventional commits with gitemojis (Ericsson internal guideline):
 - `suppress_unstable_features_warning = true` (top-level, NOT inside `[features]`)
 - `model_catalog_json = "/home/<user>/.codex/model_catalog.json"`
 - Model provider: `cliproxy` (points to localhost:8317)
+
+
+### Langfuse source code location
+/Users/zaedinzeng/projects/reference/langfuse
+
+### Don't test with strata model running on ubunt gpu-4080 it is serving the main chat !!!
+it will purge the kv cache loaded for current use

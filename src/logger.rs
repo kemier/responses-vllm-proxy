@@ -112,11 +112,7 @@ where
 /// validated/sanitized by the caller (see `resolve_client_tag` in main.rs);
 /// this only formats and guards against separator injection.
 pub fn format_client_tag(name: &str, id: &str) -> String {
-    let safe = |s: &str| -> String {
-        s.chars()
-            .map(|c| if c == '/' { '-' } else { c })
-            .collect()
-    };
+    let safe = |s: &str| -> String { s.chars().map(|c| if c == '/' { '-' } else { c }).collect() };
     format!("{}/{}", safe(name), safe(id))
 }
 

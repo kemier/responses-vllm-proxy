@@ -7,9 +7,11 @@
 //! Langfuse gets `{LANGFUSE_HOST}/api/public/otel/v1/traces` (default host
 //! `https://cloud.langfuse.com`) with Basic auth. The two can run together.
 //! Values come from the process environment, then `./.env`, then
-//! `../agent-core/.env` (the agent-cli env file). An explicit
-//! `LANGFUSE_ENV_FILE` is checked first. When nothing is set the global
-//! tracer provider stays NoOp and every helper below is inert.
+//! `../agent-core/.env` (the agent-cli env file), then the machine-level
+//! `~/.config/langfuse/env` (the same file partner-platform's tracing reads
+//! by default). An explicit `LANGFUSE_ENV_FILE` is checked first. When
+//! nothing is set the global tracer provider stays NoOp and every helper
+//! below is inert.
 //!
 //! Span tree per request (the agent span vocabulary from tracing.md Q2):
 //!
@@ -53,11 +55,7 @@ task_local! {
 
 /// Run `f` with an inbound trace-context scope. `None` values start fresh
 /// traces (no remote parent).
-pub async fn set_trace_context<F, R>(
-    traceparent: Option<&str>,
-    tracestate: Option<&str>,
-    f: F,
-) -> R
+pub async fn set_trace_context<F, R>(traceparent: Option<&str>, tracestate: Option<&str>, f: F) -> R
 where
     F: std::future::Future<Output = R>,
 {
@@ -133,6 +131,13 @@ fn dotenv_candidates() -> Vec<PathBuf> {
     }
     paths.push(PathBuf::from(".env"));
     paths.push(PathBuf::from("../agent-core/.env"));
+    // Machine-level fallback, last: `~/.config/langfuse/env` — the same file
+    // partner-platform's tracing reads by default. `TracingConfig::load` is
+    // first-file-wins, so a repo that ships its own `.env` is never silently
+    // overridden by the home directory.
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        paths.push(PathBuf::from(home).join(".config/langfuse/env"));
+    }
     paths
 }
 
@@ -393,7 +398,12 @@ pub fn kv(key: &str, value: &str) -> KeyValue {
 pub fn server_span(name: &str, attrs: Vec<KeyValue>) -> Context {
     if let Some(traceparent) = current_traceparent() {
         let tracestate = TRACE_STATE.try_get().ok().flatten();
-        return server_span_with_traceparent(name, Some(&traceparent), tracestate.as_deref(), attrs);
+        return server_span_with_traceparent(
+            name,
+            Some(&traceparent),
+            tracestate.as_deref(),
+            attrs,
+        );
     }
     root_span(name, SpanKind::Server, attrs)
 }
@@ -428,6 +438,29 @@ pub fn client_attrs() -> Vec<KeyValue> {
 /// Client-kind child span (an outbound call to the upstream vLLM).
 pub fn client_span(parent: &Context, name: &str, attrs: Vec<KeyValue>) -> Context {
     child_span(parent, name, SpanKind::Client, attrs)
+}
+
+/// Attrs for the outbound `upstream.chat` client span: the model this proxy
+/// actually resolved to, plus the explicit Langfuse observation type. Per the
+/// OTel mapping docs a recognized `langfuse.observation.type` always wins
+/// over inference; left unset, a gen_ai model attribute infers `generation`
+/// anyway — explicit is cheaper to trust than inferred when we already know
+/// what the span is.
+pub fn upstream_chat_attrs(backend_model: &str) -> Vec<KeyValue> {
+    vec![
+        kv("gen_ai.request.model", backend_model),
+        kv("langfuse.observation.type", "generation"),
+    ]
+}
+
+/// `langfuse.session.id` — groups one conversation's turns in Langfuse's
+/// session view (the OTel mapping also accepts `session.id` /
+/// `gen_ai.conversation.id`). An empty id produces no attrs.
+pub fn session_attrs(session_id: &str) -> Vec<KeyValue> {
+    if session_id.trim().is_empty() {
+        return vec![];
+    }
+    vec![kv("langfuse.session.id", session_id)]
 }
 
 /// Sampling params the client actually sent (gen_ai.request.* convention).
@@ -485,7 +518,10 @@ pub fn tool_definitions_attrs(request: &Value) -> Vec<KeyValue> {
         return vec![];
     }
     names.truncate(64);
-    vec![kv("gen_ai.tool.definitions", &serde_json::to_string(&names).unwrap_or_default())]
+    vec![kv(
+        "gen_ai.tool.definitions",
+        &serde_json::to_string(&names).unwrap_or_default(),
+    )]
 }
 
 /// Usage tokens on the root span → Langfuse `usage_details` (and cost once a
@@ -517,7 +553,10 @@ pub fn usage_attrs_with_cache(
         attrs.push(kv("gen_ai.usage.total_tokens", &total.to_string()));
     }
     if cached > 0 {
-        attrs.push(kv("gen_ai.usage.cache_read.input_tokens", &cached.to_string()));
+        attrs.push(kv(
+            "gen_ai.usage.cache_read.input_tokens",
+            &cached.to_string(),
+        ));
     }
     attrs
 }
@@ -525,14 +564,22 @@ pub fn usage_attrs_with_cache(
 /// Parse an SSE `data:` line (or raw JSON) and pull a chat-completions
 /// `usage` object out of it. Returns None when the line carries none.
 pub fn scan_usage_line(line: &str) -> Option<(i64, i64, i64, i64)> {
-    let payload = line.trim().strip_prefix("data:").unwrap_or(line.trim()).trim();
+    let payload = line
+        .trim()
+        .strip_prefix("data:")
+        .unwrap_or(line.trim())
+        .trim();
     if payload.is_empty() || payload == "[DONE]" {
         return None;
     }
     let parsed: Value = serde_json::from_str(payload).ok()?;
     let usage = parsed.get("usage")?;
     let get = |key: &str| usage.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
-    let (p, c, t) = (get("prompt_tokens"), get("completion_tokens"), get("total_tokens"));
+    let (p, c, t) = (
+        get("prompt_tokens"),
+        get("completion_tokens"),
+        get("total_tokens"),
+    );
     let cached = usage
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
@@ -620,7 +667,9 @@ pub fn extract_system_prompt(request: &Value) -> String {
 }
 
 fn text_of_part(part: &Value) -> Option<&str> {
-    part.get("text").and_then(|t| t.as_str()).or_else(|| part.as_str())
+    part.get("text")
+        .and_then(|t| t.as_str())
+        .or_else(|| part.as_str())
 }
 
 fn join_texts(parts: &[Value]) -> String {
@@ -640,7 +689,11 @@ fn capped_attr(key: &str, s: &str) -> Vec<KeyValue> {
     }
     let total = s.chars().count();
     let capped: String = s.chars().take(TRACE_INPUT_CAP).collect();
-    let suffix = if total > TRACE_INPUT_CAP { "…[truncated]" } else { "" };
+    let suffix = if total > TRACE_INPUT_CAP {
+        "…[truncated]"
+    } else {
+        ""
+    };
     vec![kv(key, &(capped + suffix))]
 }
 
@@ -677,7 +730,10 @@ pub fn observation_input_attrs(request: &Value) -> Vec<KeyValue> {
     if msgs.is_empty() {
         return vec![];
     }
-    capped_attr("langfuse.observation.input", &serde_json::to_string(&msgs).unwrap_or_default())
+    capped_attr(
+        "langfuse.observation.input",
+        &serde_json::to_string(&msgs).unwrap_or_default(),
+    )
 }
 
 /// `langfuse.observation.output` — the assistant reply of a non-streaming
@@ -763,8 +819,25 @@ mod tests {
     use super::{
         base64_encode, chat_completion_content, extract_system_prompt, langfuse_traces_url,
         observation_input_attrs, observation_output_attrs, parse_tracing_env, scan_usage_line,
-        usage_attrs, usage_attrs_from_body, usage_attrs_from_value, usage_attrs_with_cache, TRACE_INPUT_CAP,
+        session_attrs, upstream_chat_attrs, usage_attrs, usage_attrs_from_body,
+        usage_attrs_from_value, usage_attrs_with_cache, TRACE_INPUT_CAP,
     };
+
+    #[test]
+    fn helper_attrs_carry_the_explicit_langfuse_type_and_session() {
+        // Compared via Debug output: asserts content without reaching into
+        // OTel value internals or guessing trait impls.
+        let up = format!("{:?}", upstream_chat_attrs("qwen3-32b"));
+        assert!(up.contains("gen_ai.request.model"), "{up}");
+        assert!(up.contains("qwen3-32b"), "{up}");
+        assert!(up.contains("langfuse.observation.type"), "{up}");
+        assert!(up.contains("generation"), "{up}");
+
+        assert!(session_attrs("   ").is_empty());
+        let s = format!("{:?}", session_attrs("conn-abc"));
+        assert!(s.contains("langfuse.session.id"), "{s}");
+        assert!(s.contains("conn-abc"), "{s}");
+    }
 
     #[test]
     fn base64_matches_the_langfuse_auth_string() {
@@ -828,7 +901,10 @@ mod tests {
         let anthropic_blocks = serde_json::json!({
             "system": [{"type": "text", "text": "line one"}, {"type": "text", "text": "line two"}],
         });
-        assert_eq!(extract_system_prompt(&anthropic_blocks), "line one\nline two");
+        assert_eq!(
+            extract_system_prompt(&anthropic_blocks),
+            "line one\nline two"
+        );
         // OpenAI chat: system-role message, string and part-array content.
         let openai = serde_json::json!({
             "messages": [
@@ -848,7 +924,9 @@ mod tests {
         assert_eq!(extract_system_prompt(&responses), "resp sys");
         // No system anywhere → empty string.
         assert_eq!(
-            extract_system_prompt(&serde_json::json!({"messages": [{"role": "user", "content": "hi"}]})),
+            extract_system_prompt(
+                &serde_json::json!({"messages": [{"role": "user", "content": "hi"}]})
+            ),
             ""
         );
         assert_eq!(extract_system_prompt(&serde_json::json!({})), "");
@@ -862,7 +940,8 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
         });
         let input: serde_json::Value =
-            serde_json::from_str(&observation_input_attrs(&anthropic)[0].value.to_string()).unwrap();
+            serde_json::from_str(&observation_input_attrs(&anthropic)[0].value.to_string())
+                .unwrap();
         assert_eq!(input[0]["role"], "system");
         assert_eq!(input[0]["content"], "SYS");
         assert_eq!(input[1]["role"], "user");
@@ -884,7 +963,8 @@ mod tests {
     #[test]
     fn observation_input_caps_oversized_prompts() {
         let huge = "x".repeat(TRACE_INPUT_CAP + 1024);
-        let req = serde_json::json!({"system": huge, "messages": [{"role": "user", "content": "hi"}]});
+        let req =
+            serde_json::json!({"system": huge, "messages": [{"role": "user", "content": "hi"}]});
         let attrs = observation_input_attrs(&req);
         let s = attrs[0].value.to_string();
         assert!(s.ends_with("…[truncated]"));
@@ -901,7 +981,10 @@ mod tests {
         assert_eq!(chat_completion_content(&parts), "a\nb");
         // Missing choices / message / content, and non-object bodies.
         assert_eq!(chat_completion_content(&serde_json::json!({})), "");
-        assert_eq!(chat_completion_content(&serde_json::json!({"choices": []})), "");
+        assert_eq!(
+            chat_completion_content(&serde_json::json!({"choices": []})),
+            ""
+        );
         assert_eq!(chat_completion_content(&serde_json::json!(null)), "");
     }
 
@@ -919,12 +1002,16 @@ mod tests {
         // SSE lines: data: prefix, [DONE], and usage-less chunks.
         // SSE lines: data: prefix, [DONE], and usage-less chunks.
         assert_eq!(
-            scan_usage_line(r#"data: {"usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}}"#),
+            scan_usage_line(
+                r#"data: {"usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}}"#
+            ),
             Some((5, 1, 6, 0)),
         );
         // cached subset feeds Langfuse's Cached Input Tokens/Cost filters.
         assert_eq!(
-            scan_usage_line(r#"data: {"usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6, "prompt_tokens_details": {"cached_tokens": 3}}}"#),
+            scan_usage_line(
+                r#"data: {"usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6, "prompt_tokens_details": {"cached_tokens": 3}}}"#
+            ),
             Some((5, 1, 6, 3)),
         );
         let cached_attrs = usage_attrs_with_cache(10, 2, 12, 4);
