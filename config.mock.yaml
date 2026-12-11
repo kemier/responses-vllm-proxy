@@ -1,0 +1,39 @@
+# Config for the mock-backed proxy instance used by the cross-service trace e2e.
+#
+# It is a deliberately tiny subset of config.yaml: one provider, one model, no
+# throttling, no catalog. The point is not to mirror production config but to
+# have a proxy whose upstream is scripts/mock_llm.py in agent-core, so a trace
+# can be walked end to end without a GPU:
+#
+#     agent-cli --stream-json  ->  :8318 proxy  ->  :8300 mock
+#            (run/chat spans)      (server+upstream spans)
+#
+# Run it with a separate port and CONFIG_PATH so the live proxy on :8317 is
+# untouched:
+#
+#     CONFIG_PATH=config.mock.yaml OTEL_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces \
+#       LANGFUSE_ENV_FILE=~/.config/langfuse/env ./target/debug/vllm-proxy
+port: 8318
+host: "127.0.0.1"
+debug: false
+auth-dir: "/tmp/vllm-proxy-mock-auth"
+api-keys: []
+rate-limit-per-minute: 0
+max-concurrent-per-model: 0
+
+openai-compatibility:
+    - name: "mock"
+      prefix: "mock"
+      base-url: "http://127.0.0.1:8300/v1"
+      # The proxy injects stream_options.include_usage and reads the trailing
+      # usage chunk; the mock emits it, so token counts reach the span.
+      stream-usage: true
+      models:
+          - name: mock-echo
+            # The alias the CLI asks for; it differs from the backend name on
+            # purpose so gen_ai.request.model != gen_ai.response.model and the
+            # requested-vs-resolved pair is visible in Langfuse.
+            alias: mock-e2e
+            context_length: 32768
+            tags: [test]
+            input_modalities: [text]
