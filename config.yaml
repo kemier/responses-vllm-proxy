@@ -194,6 +194,24 @@ openai-compatibility:
             alias: bge-m3
             context_length: 8192
             tags: [embedding]
+    # mac-strata — Mac-local strata engine (tmux: strata-mac, log:
+    # /tmp/strata-mac-launch.log). Added 2026-12-12 for the moving-assistant
+    # voice-agent: chat + scene on the Mac box instead of strata-ubuntu,
+    # per explicit user direction. Local engine, no API key. Tool-calling
+    # verified 2026-12-12 (qwen3.8-flash-next-q2_0 returns standard tool_calls,
+    # with a reasoning_content prefix). stream-usage false: include_usage
+    # support unverified on this engine; the proxy then won't inject
+    # stream_options into requests.
+    - name: "mac-strata"
+      prefix: "mac-strata"
+      base-url: "http://127.0.0.1:8080/v1"
+      stream-usage: false
+      models:
+          - name: qwen3.8-flash-next-q2_0
+            alias: qwen3.8-flash-next-q2_0
+            context_length: 32768
+            tags: [reasoning]
+            input_modalities: [text, image]
     # gpu-1050 — llama.cpp (Debian 8681), CPU only. Added 2026-12-06 to take
     # memory L1/L2 extraction off the Mac: qwen3.6:35b holds 22.1 GB resident
     # there, and with the rest of the desktop the box runs at ~64 MB free with
