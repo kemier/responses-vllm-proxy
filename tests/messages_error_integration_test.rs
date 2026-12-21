@@ -24,7 +24,16 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower::util::ServiceExt;
 use vllm_proxy::main::config::Config;
+use vllm_proxy::main::qwen_bpe;
 use vllm_proxy::main::{handle_messages, AppState};
+
+fn install_test_tokenizer() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        qwen_bpe::install(std::path::Path::new("tokenizers/qwen4-35b-a3b-ud-q4_k_xl"))
+            .expect("qwen tokenizer");
+    });
+}
 
 static TEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -122,6 +131,7 @@ openai-compatibility:
     let config_path = tmp_dir.join("config.yaml");
     std::fs::write(&config_path, &config_yaml).unwrap();
 
+    install_test_tokenizer();
     let cfg = Arc::new(Config::load(config_path.to_str().unwrap()).unwrap());
     let state = AppState {
         cfg,
@@ -257,6 +267,15 @@ async fn healthy_stream_is_unaffected() {
     assert!(sse.contains("hello"), "content must pass through:\n{sse}");
     assert!(sse.contains("\"stop_reason\":\"end_turn\""));
     assert!(sse.contains("message_stop"));
+    let start = sse
+        .split("event: message_start")
+        .nth(1)
+        .and_then(|rest| rest.split("event:").next())
+        .unwrap_or("");
+    assert!(
+        start.contains("\"input_tokens\":") && !start.contains("\"input_tokens\":0"),
+        "message_start must carry the counted prompt size:\n{sse}"
+    );
 }
 
 #[tokio::test]

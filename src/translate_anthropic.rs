@@ -1581,12 +1581,18 @@ fn parse_toolcall_body(body: &str) -> Option<ParsedToolCall> {
 
 impl AnthropicStreamTranslator {
     pub fn new(model: &str) -> Self {
+        Self::with_input_tokens(model, 0)
+    }
+
+    /// Same as [`Self::new`], with the prompt size already known before the
+    /// upstream usage chunk arrives. Claude Code reads this from `message_start`.
+    pub fn with_input_tokens(model: &str, input_tokens: u64) -> Self {
         Self {
             message_id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             model: model.to_string(),
             started: false,
             current_block_index: 0,
-            input_tokens: 0,
+            input_tokens,
             output_tokens: 0,
             text_block_open: false,
             text_ever_emitted: false,
@@ -1628,12 +1634,9 @@ impl AnthropicStreamTranslator {
 
         let mut events = Vec::new();
 
-        if !self.started {
-            self.started = true;
-            events.push(self.message_start_event());
-        }
-
-        // Extract usage
+        // Extract usage before message_start. A backend that reports
+        // prompt_tokens on the first chunk should win over the opening count;
+        // Claude Code reads that first event and does not wait for message_delta.
         if let Some(usage) = chunk.get("usage") {
             crate::logger::debug(
                 "translate_anthropic",
@@ -1659,6 +1662,11 @@ impl AnthropicStreamTranslator {
                 self.input_tokens = pt;
                 self.output_tokens = ct;
             }
+        }
+
+        if !self.started {
+            self.started = true;
+            events.push(self.message_start_event());
         }
 
         if let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) {

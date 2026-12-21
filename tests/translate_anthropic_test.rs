@@ -392,6 +392,63 @@ fn test_anthropic_stream_usage_extracted() {
 }
 
 #[test]
+fn test_anthropic_stream_message_start_reports_prompt_tokens() {
+    let mut t = AnthropicStreamTranslator::with_input_tokens("glm-5.2", 313383);
+    let events = t.translate_line(r#"data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}"#);
+    let start = events
+        .iter()
+        .find(|e| e.contains("message_start"))
+        .expect("message_start");
+    assert!(
+        start.contains("\"input_tokens\":313383"),
+        "message_start must carry the prompt size Claude Code reads, got {start}"
+    );
+    assert!(start.contains("\"output_tokens\":1"));
+}
+
+#[test]
+fn test_anthropic_stream_message_delta_replaces_opening_prompt_count() {
+    let mut t = AnthropicStreamTranslator::with_input_tokens("glm-5.2", 100);
+    t.translate_line(r#"data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}"#);
+    t.translate_line(r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7}}"#);
+    let done = t.translate_line("data: [DONE]");
+    let msg_delta = done.iter().find(|e| e.contains("message_delta")).unwrap();
+    assert!(msg_delta.contains("\"input_tokens\":42"));
+    assert!(msg_delta.contains("\"output_tokens\":7"));
+}
+
+#[test]
+fn test_anthropic_stream_zero_usage_keeps_opening_prompt_count() {
+    let mut t = AnthropicStreamTranslator::with_input_tokens("glm-5.2", 100);
+    t.translate_line(r#"data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}"#);
+    t.translate_line(
+        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}}"#,
+    );
+    let done = t.translate_line("data: [DONE]");
+    let msg_delta = done.iter().find(|e| e.contains("message_delta")).unwrap();
+    assert!(
+        msg_delta.contains("\"input_tokens\":100"),
+        "zero cleanup usage must not erase the opening prompt count, got {msg_delta}"
+    );
+}
+
+#[test]
+fn test_anthropic_stream_first_chunk_usage_wins_over_opening_count() {
+    let mut t = AnthropicStreamTranslator::with_input_tokens("glm-5.2", 100);
+    let events = t.translate_line(
+        r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":42,"completion_tokens":0}}"#,
+    );
+    let start = events
+        .iter()
+        .find(|e| e.contains("message_start"))
+        .expect("message_start");
+    assert!(
+        start.contains("\"input_tokens\":42"),
+        "a first chunk that already reports prompt tokens must be used, got {start}"
+    );
+}
+
+#[test]
 fn test_anthropic_stream_ignores_non_data_lines() {
     let mut t = AnthropicStreamTranslator::new("glm-5.2");
     assert_eq!(t.translate_line("").len(), 0);

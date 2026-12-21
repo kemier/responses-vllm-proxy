@@ -5,6 +5,8 @@ pub mod logger;
 #[allow(clippy::duplicate_mod)]
 pub mod otel;
 #[allow(clippy::duplicate_mod)]
+pub mod qwen_bpe;
+#[allow(clippy::duplicate_mod)]
 pub mod translate_anthropic;
 #[allow(clippy::duplicate_mod)]
 pub mod translate_request;
@@ -35,7 +37,10 @@ pub type ModelCatalog = Arc<Option<Value>>;
 
 /// Provider base-url for the provider that declares `backend_model` (by name or
 /// alias), so we can ask that provider for its human-readable model names.
-fn provider_base_for_model(cfg: &config::Config, backend_model: &str) -> Option<(String, Option<String>)> {
+fn provider_base_for_model(
+    cfg: &config::Config,
+    backend_model: &str,
+) -> Option<(String, Option<String>)> {
     for p in &cfg.openai_compatibility {
         if p.models
             .iter()
@@ -853,6 +858,28 @@ async fn main() {
         &cfg.log_level,
     );
 
+    // Anthropic message_start has to carry the prompt size before upstream
+    // usage arrives. Load the configured tokenizer once; a missing pack fails
+    // startup instead of streaming input_tokens: 0 to Claude Code.
+    if let Some(dir) = cfg.tokenizer_dir.as_deref() {
+        let tokenizer_dir = resolve_tokenizer_dir(&config_path, dir);
+        if let Err(e) = qwen_bpe::install(&tokenizer_dir) {
+            logger::error(
+                "main",
+                &format!(
+                    "Failed to load tokenizer from {}: {}",
+                    tokenizer_dir.display(),
+                    e
+                ),
+            );
+            std::process::exit(1);
+        }
+        logger::info(
+            "main",
+            &format!("Loaded tokenizer from {}", tokenizer_dir.display()),
+        );
+    }
+
     // OTel span tracing: no-op unless OTEL_TRACES_ENDPOINT is set
     // (e.g. http://localhost:4318/v1/traces for otel-desktop-viewer).
     // The provider stays alive for the process lifetime; the simple
@@ -1078,6 +1105,20 @@ async fn main() {
     })
     .await
     .expect("Server error");
+}
+
+/// Resolve `tokenizer-dir` against the config file when the path is relative.
+/// Launchd sets the working directory, but a manual start from another folder
+/// must still find the pack next to `config.yaml`.
+fn resolve_tokenizer_dir(config_path: &str, tokenizer_dir: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(tokenizer_dir);
+    if dir.is_absolute() {
+        return dir.to_path_buf();
+    }
+    std::path::Path::new(config_path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(dir)
 }
 
 /// Estimate the total token count of a Chat Completions payload.
@@ -4718,6 +4759,45 @@ async fn continue_messages(
         &format!("chat {}", backend_model),
         vec![otel::kv("gen_ai.request.model", &backend_model)],
     );
+    // Count before the upstream call so message_start can carry the prompt
+    // size. A missing tokenizer is an error: streaming input_tokens 0 is what
+    // makes Claude Code and the Happier context ring show an empty window.
+    let opening_input_tokens = if is_stream {
+        let payload = cc_request.clone();
+        let counted =
+            tokio::task::spawn_blocking(move || qwen_bpe::count_chat_prompt_tokens(&payload))
+                .await
+                .unwrap_or_else(|e| Err(format!("prompt token count task failed: {e}")));
+        match counted {
+            Ok(count) => {
+                logger::info(
+                    "messages",
+                    &format!("opening input_tokens={count} model={backend_model}"),
+                );
+                count as u64
+            }
+            Err(e) => {
+                logger::error("messages", &format!("prompt token count failed: {e}"));
+                let err_payload = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": format!("prompt token count failed: {e}"),
+                    }
+                });
+                return Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&err_payload).unwrap_or_default(),
+                    ))
+                    .unwrap();
+            }
+        }
+    } else {
+        0
+    };
+
     let (resp, msg_attempts) = send_upstream_retry(state.cfg.request_retry, || {
         let req = state
             .http_client
@@ -4853,9 +4933,11 @@ async fn continue_messages(
                     // so `chat <backend>` covers decode, not just TTFB.
                     let _up_cx = otel_up_cx;
                     let inner = async {
-                        let mut translator = translate_anthropic::AnthropicStreamTranslator::new(
-                            &model_for_translator,
-                        );
+                        let mut translator =
+                            translate_anthropic::AnthropicStreamTranslator::with_input_tokens(
+                                &model_for_translator,
+                                opening_input_tokens,
+                            );
                         let mut stream = stream;
                         let mut buffer = String::new();
                         // First streamed chunk → completion_start_time (TTFT).

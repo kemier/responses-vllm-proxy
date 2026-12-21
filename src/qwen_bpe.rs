@@ -8,7 +8,8 @@
 
 use fancy_regex::Regex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -87,7 +88,7 @@ impl Tokenizer {
         if text.is_empty() {
             return 0;
         }
-        let mut total = 0usize;
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut pos = 0usize;
         for found in self.pre.find_iter(text) {
             let m = match found {
@@ -95,15 +96,42 @@ impl Tokenizer {
                 Err(_) => break,
             };
             if m.start() > pos {
-                total += self.count_piece(&text[pos..m.start()]);
+                ranges.push((pos, m.start()));
             }
-            total += self.count_piece(m.as_str());
+            ranges.push((m.start(), m.end()));
             pos = m.end();
         }
         if pos < text.len() {
-            total += self.count_piece(&text[pos..]);
+            ranges.push((pos, text.len()));
         }
-        total
+        self.count_ranges(text, &ranges)
+    }
+
+    fn count_ranges(&self, text: &str, ranges: &[(usize, usize)]) -> usize {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if ranges.len() < 4096 || threads == 1 {
+            return ranges
+                .iter()
+                .map(|&(start, end)| self.count_piece(&text[start..end]))
+                .sum();
+        }
+        let chunk = ranges.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for part in ranges.chunks(chunk) {
+                workers.push(scope.spawn(move || {
+                    part.iter()
+                        .map(|&(start, end)| self.count_piece(&text[start..end]))
+                        .sum::<usize>()
+                }));
+            }
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("tokenizer worker panicked"))
+                .sum()
+        })
     }
 
     fn count_piece(&self, piece: &str) -> usize {
@@ -122,25 +150,93 @@ impl Tokenizer {
         total
     }
 
+    fn pair_rank(&self, left: &str, right: &str) -> Option<u32> {
+        self.ranks
+            .get(left)
+            .and_then(|next| next.get(right))
+            .copied()
+    }
+
     fn bpe_len(&self, piece: &str) -> usize {
         let unicode: String = piece
             .as_bytes()
             .iter()
             .map(|&b| self.bytes[b as usize])
             .collect();
-        let mut word: Vec<String> = unicode.chars().map(|c| c.to_string()).collect();
-        if word.len() <= 1 {
-            return word.len();
+        let mut sym: Vec<String> = unicode.chars().map(|c| c.to_string()).collect();
+        let n = sym.len();
+        if n <= 1 {
+            return n;
         }
+        // Short pre-token pieces are the common case. Building a heap for each
+        // one costs more than scanning a handful of pairs.
+        if n <= 32 {
+            return self.bpe_len_scan(sym);
+        }
+        // Same merge order as a left-to-right scan: lowest rank, then leftmost
+        // pair. A heap avoids rescanning every pair after each merge, which is
+        // what made a 180k-token prompt take hundreds of milliseconds.
+        let mut prev: Vec<isize> = (0..n as isize).map(|i| i - 1).collect();
+        let mut next: Vec<isize> = (0..n)
+            .map(|i| if i + 1 < n { (i + 1) as isize } else { -1 })
+            .collect();
+        let mut generation = vec![0u32; n];
+        let mut alive = n;
+        let mut heap = BinaryHeap::new();
+        let push_pair = |heap: &mut BinaryHeap<MergeCand>,
+                         sym: &[String],
+                         next: &[isize],
+                         generation: &[u32],
+                         i: usize| {
+            let j = next[i];
+            if j < 0 {
+                return;
+            }
+            let j = j as usize;
+            if let Some(rank) = self.pair_rank(&sym[i], &sym[j]) {
+                heap.push(MergeCand {
+                    rank,
+                    index: i,
+                    left_gen: generation[i],
+                    right_gen: generation[j],
+                });
+            }
+        };
+        for i in 0..n {
+            push_pair(&mut heap, &sym, &next, &generation, i);
+        }
+        while let Some(cand) = heap.pop() {
+            let i = cand.index;
+            let j = next[i];
+            if j < 0 {
+                continue;
+            }
+            let j = j as usize;
+            if generation[i] != cand.left_gen || generation[j] != cand.right_gen {
+                continue;
+            }
+            sym[i] = format!("{}{}", sym[i], sym[j]);
+            generation[i] = generation[i].wrapping_add(1);
+            generation[j] = generation[j].wrapping_add(1);
+            let after = next[j];
+            next[i] = after;
+            if after >= 0 {
+                prev[after as usize] = i as isize;
+            }
+            alive -= 1;
+            if prev[i] >= 0 {
+                push_pair(&mut heap, &sym, &next, &generation, prev[i] as usize);
+            }
+            push_pair(&mut heap, &sym, &next, &generation, i);
+        }
+        alive
+    }
+
+    fn bpe_len_scan(&self, mut word: Vec<String>) -> usize {
         loop {
             let mut best: Option<(u32, usize)> = None;
             for i in 0..word.len() - 1 {
-                let rank = self
-                    .ranks
-                    .get(word[i].as_str())
-                    .and_then(|next| next.get(word[i + 1].as_str()))
-                    .copied();
-                if let Some(rank) = rank {
+                if let Some(rank) = self.pair_rank(&word[i], &word[i + 1]) {
                     if best.map(|(r, _)| rank < r).unwrap_or(true) {
                         best = Some((rank, i));
                     }
@@ -160,6 +256,35 @@ impl Tokenizer {
     }
 }
 
+/// Lowest merge rank wins; equal ranks keep the leftmost pair, matching the
+/// previous full scan.
+struct MergeCand {
+    rank: u32,
+    index: usize,
+    left_gen: u32,
+    right_gen: u32,
+}
+
+impl PartialEq for MergeCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank == other.rank && self.index == other.index
+    }
+}
+impl Eq for MergeCand {}
+impl PartialOrd for MergeCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MergeCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .rank
+            .cmp(&self.rank)
+            .then_with(|| other.index.cmp(&self.index))
+    }
+}
+
 pub fn install(dir: &Path) -> Result<(), String> {
     let tok = Tokenizer::load(dir)?;
     TOKENIZER
@@ -170,6 +295,69 @@ pub fn install(dir: &Path) -> Result<(), String> {
 /// Token count when the Strata tokenizer is loaded. `None` before `install`.
 pub fn count_tokens(text: &str) -> Option<usize> {
     TOKENIZER.get().map(|tok| tok.count(text))
+}
+
+/// Count the prompt a Chat Completions request will send upstream.
+///
+/// The served model's usage arrives only on the final stream chunk, while
+/// Claude Code reads the prompt size from Anthropic `message_start`. This
+/// counts the translated request with the installed Qwen tokenizer: message
+/// roles and text, tool calls, and tool schemas. Image bytes are not text, so
+/// they are left to the provider's final usage.
+pub fn count_chat_prompt_tokens(payload: &Value) -> Result<usize, String> {
+    let tok = TOKENIZER
+        .get()
+        .ok_or_else(|| "Qwen tokenizer is not installed".to_string())?;
+    let mut total = 0usize;
+    if let Some(messages) = payload.get("messages").and_then(|m| m.as_array()) {
+        for msg in messages {
+            if let Some(role) = msg.get("role").and_then(|r| r.as_str()) {
+                total += tok.count(role);
+            }
+            count_content(tok, msg.get("content"), &mut total);
+            if let Some(tool_calls) = msg.get("tool_calls").and_then(|tc| tc.as_array()) {
+                for tc in tool_calls {
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
+                            total += tok.count(name);
+                        }
+                        match func.get("arguments") {
+                            Some(Value::String(args)) => total += tok.count(args),
+                            Some(args) => total += tok.count(&args.to_string()),
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tools) = payload.get("tools").and_then(|t| t.as_array()) {
+        for tool in tools {
+            total += tok.count(&tool.to_string());
+        }
+    }
+    Ok(total)
+}
+
+fn count_content(tok: &Tokenizer, content: Option<&Value>, total: &mut usize) {
+    let Some(content) = content else {
+        return;
+    };
+    if let Some(text) = content.as_str() {
+        *total += tok.count(text);
+        return;
+    }
+    let Some(parts) = content.as_array() else {
+        return;
+    };
+    for part in parts {
+        if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+            *total += tok.count(text);
+        }
+        if let Some(text) = part.as_str() {
+            *total += tok.count(text);
+        }
+    }
 }
 
 /// GPT-2 byte-to-unicode map. Byte 32 becomes U+0120 (`Ġ`), which is how the
@@ -233,6 +421,56 @@ mod tests {
             (490..=510).contains(&delta),
             "content delta {delta} is not the 499 Strata reported"
         );
+    }
+
+    fn naive_bpe_len(tok: &Tokenizer, piece: &str) -> usize {
+        let unicode: String = piece
+            .as_bytes()
+            .iter()
+            .map(|&b| tok.bytes[b as usize])
+            .collect();
+        let mut word: Vec<String> = unicode.chars().map(|c| c.to_string()).collect();
+        if word.len() <= 1 {
+            return word.len();
+        }
+        loop {
+            let mut best: Option<(u32, usize)> = None;
+            for i in 0..word.len() - 1 {
+                if let Some(rank) = tok.pair_rank(&word[i], &word[i + 1]) {
+                    if best.map(|(r, _)| rank < r).unwrap_or(true) {
+                        best = Some((rank, i));
+                    }
+                }
+            }
+            let Some((_, i)) = best else {
+                break;
+            };
+            let merged = format!("{}{}", word[i], word[i + 1]);
+            word[i] = merged;
+            word.remove(i + 1);
+            if word.len() == 1 {
+                break;
+            }
+        }
+        word.len()
+    }
+
+    #[test]
+    fn heap_merge_matches_left_to_right_scan() {
+        let tok = tok();
+        let samples = [
+            "hello",
+            "The quick brown fox jumps over the lazy dog.",
+            "fn count_chat_prompt_tokens(payload: &Value) -> Result<usize, String>",
+            "重复的中文提示词，加上 English identifiers_and_123",
+        ];
+        for sample in samples {
+            assert_eq!(
+                tok.bpe_len(sample),
+                naive_bpe_len(&tok, sample),
+                "merge order changed for {sample}"
+            );
+        }
     }
 
     #[test]
